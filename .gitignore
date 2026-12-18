@@ -24,3 +24,6 @@ python/**/reference/
 python/**/*.so
 python/**/*.dylib
 python/**/build/
+
+# xcodebuild output (hy3d CLI with bundled Metal kernels)
+.xcbuild*/

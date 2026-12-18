@@ -5,28 +5,41 @@ import HunyuanPaintMLX
 
 // MARK: - hy3d generate (chained shape -> paint; the flagship demo)
 
-func cmdGenerate(_ args: Args) throws {
-    guard let imagePath = args.positional.first else { throw CLIError("generate: missing <image.png>") }
-    guard let out = args.str("o", "output") else { throw CLIError("generate: missing -o <out.glb>") }
-    guard let shapeW = args.str("shape-weights") else { throw CLIError("generate: missing --shape-weights <dir>") }
-    guard let paintW = args.str("paint-weights") else { throw CLIError("generate: missing --paint-weights <dir>") }
-    guard let shapeURL = resolveShapeWeights(shapeW) else {
-        throw CLIError("generate: no .safetensors checkpoint under \(shapeW)")
-    }
-    guard let cg = loadCGImage(imagePath) else { throw CLIError("generate: cannot read image \(imagePath)") }
+let generateFlagNames: Set<String> = [
+    "o", "output", "shape-weights", "paint-weights", "paint-model", "steps", "guidance", "octree",
+    "resolution", "quantize", "paint-steps", "res", "tex", "no-superres", "seed", "json",
+]
 
+func cmdGenerate(_ args: Args) throws {
+    runReported(args) { _ in try runGenerate(args) }
+}
+
+private func runGenerate(_ args: Args) throws {
+    try rejectUnknownFlags(args, allowed: generateFlagNames)
     // shape knobs
-    let steps = args.int("steps") ?? 30
-    let guidance = args.float("guidance") ?? 5.0
-    let resolution = args.int("octree") ?? 256
-    let quantize = args.int("quantize") ?? 0
-    let seed = UInt64(args.int("seed") ?? 0)
+    let steps = try args.validatedSteps() ?? 30
+    let guidance = try args.validatedGuidance()
+    let resolution = try args.validatedOctree()
+    let quantize = try args.validatedQuantize()
+    let seed = try args.validatedSeed()
     // paint knobs
     let paintModel = (args.str("paint-model") ?? "rgb").lowercased()
-    let paintSteps = args.int("paint-steps") ?? 15
-    let res = args.int("res") ?? 512
-    let tex = args.int("tex") ?? (paintModel == "pbr" ? 4096 : 2048)
+    guard ["rgb", "pbr"].contains(paintModel) else { throw usageError("--paint-model must be rgb or pbr") }
+    let paintSteps = try args.validatedInt(["paint-steps"], in: 1...200) ?? 15
+    let res = try args.validatedInt(["res"], in: 64...2048) ?? 512
+    let tex = try args.validatedInt(["tex"], in: 64...8192) ?? (paintModel == "pbr" ? 4096 : 2048)
     let superRes = !args.flag("no-superres")
+
+    guard let imagePath = args.positional.first else { throw usageError("generate: missing <image.png>") }
+    guard let out = args.str("o", "output") else { throw usageError("generate: missing -o <out.glb>") }
+    guard let shapeW = args.str("shape-weights") else { throw usageError("generate: missing --shape-weights <dir>") }
+    guard let paintW = args.str("paint-weights") else { throw usageError("generate: missing --paint-weights <dir>") }
+    guard let shapeURL = resolveShapeWeights(shapeW) else {
+        throw ShapeCLIError(code: "weights_missing", exit: .weights, message: "generate: no .safetensors checkpoint under \(shapeW)")
+    }
+    guard let cg = loadCGImage(imagePath) else {
+        throw ShapeCLIError(code: "image_unreadable", exit: .input, message: "generate: cannot read image \(imagePath)")
+    }
 
     // ---- 1. shape ----
     print("generate[1/2] shape: \(shapeURL.lastPathComponent)  steps=\(steps) octree=\(resolution)")
@@ -55,7 +68,7 @@ func cmdGenerate(_ args: Args) throws {
         try writeGLB(path: out, vertices: r.vertices, faces: r.faces, uvs: r.uvs,
                      baseColorPNG: r.albedoPNG, metallicRoughnessPNG: nil)
     default:
-        throw CLIError("generate: --paint-model must be rgb or pbr")
+        throw usageError("--paint-model must be rgb or pbr")
     }
     print("generate: wrote \(out)")
 }
