@@ -2,55 +2,103 @@ import Foundation
 import CoreGraphics
 import MLX
 
-/// High-level, app-facing entry point: load a 2mini checkpoint once, then turn a photo into a mesh
-/// entirely on-device (MLX) — no Python, no fixtures, no network. Suitable for the iOS sandbox.
+/// High-level, app-facing entry point: load a Hunyuan3D shape checkpoint once, then turn one photo
+/// (or up to four tagged views, for Hunyuan3D-2mv) into a mesh entirely on-device (MLX) — no
+/// Python, no fixtures, no network. Suitable for the iOS sandbox.
 public final class ShapeGenerator {
     public let dit: DiT
     public let vae: VAE
-    public let dino: DINOv2
     public let numLatents: Int
+    /// The checkpoint carries a `DinoImageEncoderMV` conditioner (Hunyuan3D-2mv family).
+    public let isMultiView: Bool
+    /// Low-memory mode: the DINOv2 conditioner (~2.3 GB fp16) is dropped right after the views
+    /// are encoded and lazily re-read from the checkpoint on the next run, so it is never resident
+    /// during denoise / decode. Costs a few seconds of reload per run.
+    public let lowMemory: Bool
 
-    /// Load a bundled 2mini checkpoint (single `.safetensors`) and build DiT + VAE + DINOv2.
-    /// Weights stay in their on-disk dtype (fp16) — upcasting to fp32 would double resident memory
-    /// (~3.6 GB -> ~7.6 GB) and OOM every iOS device. fp16 is also the reference activation dtype.
+    private let weightsURL: URL
+    private let dtype: DType
+    private let quantize: Int
+    private var _dino: DINOv2?
+
+    /// The DINOv2 conditioner (re-read from the checkpoint on demand in low-memory mode).
+    public func conditioner() throws -> DINOv2 {
+        if let d = _dino { return d }
+        let d = try Self.loadDINO(weightsURL, dtype: dtype, quantize: quantize)
+        _dino = d
+        return d
+    }
+
+    /// Back-compat accessor for parity tooling (traps only if the checkpoint vanished mid-run).
+    public var dino: DINOv2 { try! conditioner() }
+
+    /// Load a checkpoint (single `.safetensors` + sibling `config.yaml`) and build DiT + VAE + DINOv2.
+    /// Weights stay in their on-disk dtype (fp16) — upcasting to fp32 would double resident memory.
     /// `quantize`: 0 = fp16, or 4 / 8 for weights-only quantization of the bulk DiT + DINO linears
-    /// (group size 64; VAE, norms, embedders + the projection/skip linears stay fp16). 4-bit cuts
-    /// resident weights ~2.5× (≈3.6 GB -> ≈1.4 GB).
+    /// (group size 64; VAE, norms, embedders + the projection/skip linears stay fp16).
     public init(weightsURL: URL, dtype: DType = .float16, quantize: Int = 0,
-                numLatents: Int = 512, cacheLimitMB: Int = 256) throws {
+                numLatents: Int = 512, cacheLimitMB: Int = 256, lowMemory: Bool = false) throws {
         MLX.Memory.cacheLimit = cacheLimitMB * 1024 * 1024    // keep the buffer cache off the jetsam limit
-        let cfg = Self.readConfig(weightsURL)                 // per-model DiT shape (mini / 2.0 / turbo)
-        let weights = try loadArrays(url: weightsURL)
-        let condPrefix = "conditioner.main_image_encoder.model."
-        var dw: [String: MLXArray] = [:], vw: [String: MLXArray] = [:], nw: [String: MLXArray] = [:]
+        let cfg = Self.readConfig(weightsURL)                 // per-model DiT shape (mini / 2.0 / turbo / mv)
+        var weights = try loadArrays(url: weightsURL)          // lazy: tensors load on first eval
+        var dw: [String: MLXArray] = [:], vw: [String: MLXArray] = [:]
         for (k, v) in weights {
             let w = v.dtype == dtype ? v : v.asType(dtype)
             if k.hasPrefix("model.") { dw[String(k.dropFirst(6))] = w }
             else if k.hasPrefix("vae.") { vw[String(k.dropFirst(4))] = w }
-            else if k.hasPrefix(condPrefix) { nw[String(k.dropFirst(condPrefix.count))] = w }
         }
+        // Only the conditioner is still read from `weights`; holding the DiT/VAE entries here
+        // too would keep their fp16 buffers alive after quantization.
+        weights = weights.filter { $0.key.hasPrefix(Self.condPrefix) }
         let bits = (quantize == 4 || quantize == 8) ? quantize : 4, group = 64
         if quantize == 4 || quantize == 8 {
-            dw = Self.quantizeWeights(dw, bits: quantize, group: group,
+            // One tensor at a time: load fp16 → pack → free fp16, so the load never holds the
+            // full fp16 DiT and its packed copy at once (peak ≈ packed size + one tensor).
+            Self.quantizeInPlace(&dw, bits: quantize, group: group,
                 skip: ["latent_in", "time_in", "cond_in", "guidance_in", "final_layer", "x_embedder"])
-            nw = Self.quantizeWeights(nw, bits: quantize, group: group, skip: ["embeddings"])
-            eval(Array(dw.values)); eval(Array(nw.values))   // materialize the packed 4-bit, drop fp16
         }
         self.dit = DiT(weights: dw, depth: cfg?.depth ?? 8, depthSingle: cfg?.depthSingle ?? 16,
                        guidanceEmbed: cfg?.guidanceEmbed ?? false, bits: bits, groupSize: group)
-        // Audit fix (a): the ShapeVAE scale_factor is per-checkpoint (2mini 1.0188…, the whole 2.0
-        // family 0.99909…, 2.1 1.00395…). It was previously hardcoded to the 2mini value, giving a
-        // silent ~2% SDF-scale error on every non-mini model. Read it from config.yaml and pass it
-        // through; fall back to the 2mini value when the config is absent.
+        // The ShapeVAE scale_factor is per-checkpoint (2mini 1.0188…, the 2.0 / 2mv family 0.99909…).
         self.vae = VAE(weights: vw, scaleFactor: cfg?.scaleFactor ?? 1.0188137)
-        self.dino = DINOv2(weights: nw, bits: bits, groupSize: group)
         self.numLatents = cfg?.numLatents ?? numLatents
+        self.isMultiView = cfg?.conditioner == "DinoImageEncoderMV"
+        self.lowMemory = lowMemory
+        self.weightsURL = weightsURL
+        self.dtype = dtype
+        self.quantize = quantize
+        self._dino = try Self.loadDINO(weights: &weights, dtype: dtype, quantize: quantize)
     }
 
-    struct ModelConfig { let depth: Int; let depthSingle: Int; let guidanceEmbed: Bool; let numLatents: Int; let scaleFactor: Float }
+    private static let condPrefix = "conditioner.main_image_encoder.model."
+
+    private static func loadDINO(_ url: URL, dtype: DType, quantize: Int) throws -> DINOv2 {
+        var all = try loadArrays(url: url)   // lazy; only conditioner tensors are ever evaluated
+        return try loadDINO(weights: &all, dtype: dtype, quantize: quantize)
+    }
+
+    /// Takes the conditioner tensors out of `weights` (so quantization can free each fp16
+    /// tensor as soon as it is packed).
+    private static func loadDINO(weights: inout [String: MLXArray], dtype: DType, quantize: Int) throws -> DINOv2 {
+        var nw: [String: MLXArray] = [:]
+        for k in weights.keys where k.hasPrefix(condPrefix) {
+            let v = weights.removeValue(forKey: k)!
+            nw[String(k.dropFirst(condPrefix.count))] = v.dtype == dtype ? v : v.asType(dtype)
+        }
+        let bits = (quantize == 4 || quantize == 8) ? quantize : 4
+        if quantize == 4 || quantize == 8 {
+            quantizeInPlace(&nw, bits: quantize, group: 64, skip: ["embeddings"])
+        }
+        return DINOv2(weights: nw, bits: bits, groupSize: 64)
+    }
+
+    struct ModelConfig {
+        let depth: Int; let depthSingle: Int; let guidanceEmbed: Bool; let numLatents: Int
+        let scaleFactor: Float; let conditioner: String?
+    }
 
     /// Parse the per-model shape params from the checkpoint's sibling `config.yaml`
-    /// (so mini / 2.0 / turbo variants all load correctly). Minimal key-scan — no YAML lib.
+    /// (so mini / 2.0 / turbo / mv variants all load correctly). Minimal key-scan — no YAML lib.
     static func readConfig(_ weightsURL: URL) -> ModelConfig? {
         let url = weightsURL.deletingLastPathComponent().appendingPathComponent("config.yaml")
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
@@ -58,7 +106,9 @@ public final class ShapeGenerator {
             for raw in text.split(separator: "\n") {
                 let line = raw.trimmingCharacters(in: .whitespaces)
                 if line.hasPrefix("\(key):") {
-                    return line.dropFirst(key.count + 1).trimmingCharacters(in: .whitespaces)
+                    let v = line.dropFirst(key.count + 1)
+                    let noComment = v.split(separator: "#", maxSplits: 1).first.map(String.init) ?? ""
+                    return noComment.trimmingCharacters(in: .whitespaces)
                 }
             }
             return nil
@@ -66,15 +116,37 @@ public final class ShapeGenerator {
         guard let d = value("depth").flatMap({ Int($0) }),
               let ds = value("depth_single_blocks").flatMap({ Int($0) }),
               let nl = value("num_latents").flatMap({ Int($0) }) else { return nil }
-        // Audit fix (a): parse scale_factor; default to the 2mini value if the key is absent.
         let sf = value("scale_factor").flatMap { Float($0) } ?? 1.0188137142395404
         return ModelConfig(depth: d, depthSingle: ds,
                            guidanceEmbed: value("guidance_embed")?.lowercased() == "true",
-                           numLatents: nl, scaleFactor: sf)
+                           numLatents: nl, scaleFactor: sf, conditioner: value("type"))
+    }
+
+    /// Whether the checkpoint next to `weightsURL` is a multi-view (2mv) model, without loading it.
+    public static func isMultiViewCheckpoint(_ weightsURL: URL) -> Bool {
+        readConfig(weightsURL)?.conditioner == "DinoImageEncoderMV"
     }
 
     /// Quantize the 2-D linear weights of a sub-model in place, skipping any path in `skip` and any
     /// weight whose input dim isn't a multiple of the group size. Mirrors hy3dmlx.convert._quantize.
+    static func quantizeInPlace(_ d: inout [String: MLXArray], bits: Int, group: Int, skip: [String]) {
+        let keys = d.keys.filter { k in
+            guard k.hasSuffix(".weight"), let v = d[k] else { return false }
+            return v.ndim == 2 && v.dim(1) % group == 0 && !skip.contains(where: { k.contains($0) })
+        }.sorted()
+        for (i, k) in keys.enumerated() {
+            guard let v = d.removeValue(forKey: k) else { continue }
+            let (wq, scales, biases) = quantized(v, groupSize: group, bits: bits)
+            if let biases { eval(wq, scales, biases) } else { eval(wq, scales) }
+            d[k] = wq
+            d["\(k).scales"] = scales
+            if let biases { d["\(k).biases"] = biases }
+            if i % 16 == 15 { MLX.GPU.clearCache() }
+        }
+        eval(Array(d.values))
+        MLX.GPU.clearCache()
+    }
+
     static func quantizeWeights(_ d: [String: MLXArray], bits: Int, group: Int,
                                 skip: [String]) -> [String: MLXArray] {
         var out = d
@@ -90,22 +162,109 @@ public final class ShapeGenerator {
 
     public struct Progress: Sendable { public let stage: String; public let fraction: Float }
 
-    /// Full on-device pipeline: photo -> watertight mesh.
-    /// `isCancelled` is polled per denoise step and at each stage boundary; returns nil if it fires.
+    /// Timing + memory of the most recent `generate` call (seconds / bytes).
+    public struct RunStats: Sendable, Codable {
+        public var views = 0
+        public var condTokens = 0
+        public var conditioningSeconds = 0.0
+        public var denoiseSeconds = 0.0
+        public var decodeSeconds = 0.0
+        public var meshSeconds = 0.0
+        public var totalSeconds = 0.0
+        /// MLX peak active (GPU) memory during the run.
+        public var peakMLXBytes = 0
+        public var vertices = 0
+        public var faces = 0
+    }
+    public private(set) var lastRunStats = RunStats()
+
+    /// Full on-device pipeline: photo -> watertight mesh. For a multi-view checkpoint a single
+    /// image is conditioned as the front view (exactly what the official MV pipeline does with
+    /// `{"front": image}`). `isCancelled` is polled per view / denoise step / stage boundary.
     public func generate(image: CGImage, steps: Int = 30, guidance: Float = 5.0,
                          seed: UInt64 = 0, resolution: Int = 256, octree: Bool = true,
                          isCancelled: () -> Bool = { false },
                          onPreview: ((Mesh) -> Void)? = nil,
                          onProgress: ((Progress) -> Void)? = nil) -> Mesh? {
+        if isMultiView {
+            return try? generate(views: [ViewImage(slot: .front, image: image)], steps: steps,
+                                 guidance: guidance, seed: seed, resolution: resolution, octree: octree,
+                                 isCancelled: isCancelled, onPreview: onPreview, onProgress: onProgress)
+        }
+        let t0 = Date()
+        MLX.Memory.peakMemory = 0
         guard let pix = Preprocess.dinoPixels(cgImage: image) else { return nil }
         if isCancelled() { return nil }
         onProgress?(.init(stage: "Conditioning image", fraction: 0.05))
         // Turbo/distilled models embed guidance and skip CFG → conditional embedding only.
-        let embed = dino(pix)
-        let cond = dit.guidanceEmbed ? embed : concatenated([embed, dino.unconditional(1)], axis: 0)
+        guard let enc = try? conditioner() else { return nil }
+        let embed = enc(pix)
+        let cond = dit.guidanceEmbed ? embed : concatenated([embed, enc.unconditional(1)], axis: 0)
         eval(cond)
-        if isCancelled() { return nil }
+        releaseConditionerIfLowMemory()
+        var stats = RunStats(views: 1, condTokens: embed.dim(1),
+                             conditioningSeconds: -t0.timeIntervalSinceNow)
+        return run(cond: cond, stats: &stats, t0: t0, steps: steps, guidance: guidance, seed: seed,
+                   resolution: resolution, octree: octree, isCancelled: isCancelled,
+                   onPreview: onPreview, onProgress: onProgress)
+    }
 
+    /// Multi-view pipeline (Hunyuan3D-2mv): 1–4 views tagged front/left/back/right.
+    /// Views are preprocessed + encoded one at a time (sequential, low peak memory), then their
+    /// view-embedded tokens are concatenated and fed to the unchanged DiT.
+    /// Throws for invalid input (no views, duplicates, unreadable image, single-view checkpoint);
+    /// returns nil on cancellation.
+    public func generate(views: [ViewImage], steps: Int = 5, guidance: Float = 5.0,
+                         seed: UInt64 = 0, resolution: Int = 256, octree: Bool = true,
+                         isCancelled: () -> Bool = { false },
+                         onPreview: ((Mesh) -> Void)? = nil,
+                         onProgress: ((Progress) -> Void)? = nil) throws -> Mesh? {
+        guard isMultiView else { throw MultiViewError.notMultiViewModel }
+        guard !views.isEmpty else { throw MultiViewError.noViews }
+        let t0 = Date()
+        MLX.Memory.peakMemory = 0
+        var pixels: [(slot: ViewSlot, pixels: MLXArray)] = []
+        for v in views {
+            guard let p = Preprocess.dinoPixels(cgImage: v.image) else { throw MultiViewError.unreadableView(v.slot) }
+            pixels.append((v.slot, p))
+        }
+        onProgress?(.init(stage: "Conditioning \(views.count) view\(views.count == 1 ? "" : "s")", fraction: 0.05))
+        guard let embed = try conditioner().encodeViews(pixels, isCancelled: isCancelled) else { return nil }
+        pixels.removeAll()
+        // CFG variants (non-turbo 2mv) pair the conditional tokens with an all-zero unconditional
+        // embedding of the same length (num_patches * len(view_idxs)).
+        let cond = dit.guidanceEmbed ? embed : concatenated([embed, MLXArray.zeros(embed.shape, dtype: embed.dtype)], axis: 0)
+        eval(cond)
+        releaseConditionerIfLowMemory()
+        if isCancelled() { return nil }
+        var stats = RunStats(views: views.count, condTokens: embed.dim(1),
+                             conditioningSeconds: -t0.timeIntervalSinceNow)
+        return run(cond: cond, stats: &stats, t0: t0, steps: steps, guidance: guidance, seed: seed,
+                   resolution: resolution, octree: octree, isCancelled: isCancelled,
+                   onPreview: onPreview, onProgress: onProgress)
+    }
+
+    /// Encode views to the conditioning tensor only (used by parity tooling).
+    public func encodeViews(_ views: [ViewImage]) throws -> MLXArray? {
+        var pixels: [(slot: ViewSlot, pixels: MLXArray)] = []
+        for v in views {
+            guard let p = Preprocess.dinoPixels(cgImage: v.image) else { throw MultiViewError.unreadableView(v.slot) }
+            pixels.append((v.slot, p))
+        }
+        return try conditioner().encodeViews(pixels)
+    }
+
+    private func releaseConditionerIfLowMemory() {
+        guard lowMemory else { return }
+        _dino = nil
+        MLX.Memory.clearCache()
+    }
+
+    // swiftlint:disable:next function_parameter_count
+    private func run(cond: MLXArray, stats: inout RunStats, t0: Date, steps: Int, guidance: Float,
+                     seed: UInt64, resolution: Int, octree: Bool, isCancelled: () -> Bool,
+                     onPreview: ((Mesh) -> Void)?, onProgress: ((Progress) -> Void)?) -> Mesh? {
+        if isCancelled() { return nil }
         let pipe = Pipeline(dit: dit, vae: vae)
         let noise = Sampler.noise(numLatents: numLatents, seed: seed)
         let sigmas = dit.guidanceEmbed ? Sampler.consistencySigmas(steps) : Sampler.flowMatchSigmas(steps)
@@ -113,6 +272,7 @@ public final class ShapeGenerator {
         // surface emerges partway through denoising; earlier steps are skipped when empty).
         let previewSteps: Set<Int> = onPreview == nil ? []
             : Set([0.4, 0.55, 0.7, 0.85].map { Int((Float(steps) * Float($0)).rounded()) })
+        let tDen = Date()
         let lat = pipe.denoise(cond: cond, noise: noise, sigmas: sigmas, guidance: guidance,
                                guidanceEmbed: dit.guidanceEmbed, isCancelled: isCancelled) { i, n, curLat in
             onProgress?(.init(stage: "Denoising (\(i)/\(n))", fraction: 0.1 + 0.6 * Float(i) / Float(n)))
@@ -123,17 +283,28 @@ public final class ShapeGenerator {
                 if !m.vertices.isEmpty && !m.faces.isEmpty { onPreview(m) }
             }
         }
-        eval(lat); MLX.Memory.clearCache()        // release the 30-step denoise buffers before decode
+        eval(lat); MLX.Memory.clearCache()        // release the denoise buffers before decode
+        stats.denoiseSeconds = -tDen.timeIntervalSinceNow
         if isCancelled() { return nil }
 
         onProgress?(.init(stage: "Decoding shape", fraction: 0.72))
-        let grid = octree ? pipe.gridSDFOctree(latents: lat, resolution: resolution)
+        let tDec = Date()
+        let grid = octree ? pipe.gridSDFOctree(latents: lat, resolution: resolution,
+                                               numChunks: lowMemory ? 4000 : 8000)
                           : pipe.gridSDF(latents: lat, resolution: resolution)
         eval(grid); MLX.Memory.clearCache()       // release decode buffers before marching cubes
+        stats.decodeSeconds = -tDec.timeIntervalSinceNow
         if isCancelled() { return nil }
 
         onProgress?(.init(stage: "Building mesh", fraction: 0.9))
+        let tMesh = Date()
         let mesh = MarchingCubes.extract(grid: grid, level: 0.0)
+        stats.meshSeconds = -tMesh.timeIntervalSinceNow
+        stats.totalSeconds = -t0.timeIntervalSinceNow
+        stats.peakMLXBytes = MLX.Memory.peakMemory
+        stats.vertices = mesh.vertices.count
+        stats.faces = mesh.faces.count
+        lastRunStats = stats
         onProgress?(.init(stage: "Done", fraction: 1.0))
         return mesh
     }
