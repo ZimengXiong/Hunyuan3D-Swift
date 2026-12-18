@@ -125,8 +125,13 @@ func printUsage() {
     hy3d — Hunyuan3D shape + paint, native MLX-Swift.
 
     USAGE:
-      hy3d shape    <image.png> -o <out.glb> --weights <dir>
-                    [--steps N] [--guidance F] [--octree N] [--quantize 4|8] [--seed N]
+      hy3d shape    [<image.png>] -o <out.glb|obj|stl|ply> (--weights <dir> | --model small|large|mv|auto)
+                    [--front P] [--left P] [--back P] [--right P] [--views front=P,back=P,...]
+                    [--sheet P [--layout auto|2x2|1x4|4x1] [--order auto|front,left,back,right] [--no-ocr]]
+                    [--save-views <dir>] [--steps N] [--guidance F] [--octree N] [--quantize 4|8]
+                    [--seed N] [--low-memory | --no-auto-low-memory] [--format glb|obj|stl|ply] [--json]
+
+      hy3d split-sheet <sheet.png> -o <dir> [--layout ...] [--order ...] [--no-ocr] [--json]
 
       hy3d paint    <mesh.glb|obj> <image.png> -o <out.glb> --weights <dir>
                     [--model rgb|pbr] [--res N] [--steps N] [--tex N] [--no-superres] [--seed N]
@@ -137,11 +142,21 @@ func printUsage() {
 
       hy3d parity-shape [--fixtures <dir>] [--weights <dir>] [--weights-turbo <dir>]
       hy3d parity-paint [--fixtures <dir>]
+      hy3d parity-mv    --weights <mv dir> [--fixtures <dir>]
 
     Fixture directory for the parity panels resolves from --fixtures, else $HY3D_FIXTURES,
     else ./fixtures.
 
     Notes:
+      • Multi-view (Hunyuan3D-2mv): views are front, left, back, right. "left" is the view in which
+        the object's front points to the LEFT of the image (front rotated 90° clockwise, seen from
+        above); "right" is the opposite. Any 1-4 views. A positional image with views = the front.
+      • Shape-only output; --octree defaults to 256 (conservative). Steps default to 5 for mv-turbo,
+        8 for 2.0-turbo, 30 for 2mini.
+      • --json prints one JSON object per line (events: info, loading, loaded, progress, result,
+        error, cancelled). Exit codes: 0 ok, 1 failed, 2 usage, 3 weights missing, 4 bad input /
+        sheet needs --order, 5 memory, 130 cancelled.
+      • --model resolves installed Modelr slots ($HY3D_MODELS_DIR, then Modelr-Dev, then Modelr).
       • shape --weights points at a checkpoint directory (model.fp16.safetensors + config.yaml).
       • paint --weights points at a weights root containing hunyuan3d-paint-v2-0/,
         hunyuan3d-paintpbr-v2-1/, dinov2-giant/, realesrgan/.
