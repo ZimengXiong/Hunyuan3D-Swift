@@ -27,4 +27,3 @@ python/**/build/
 
 # xcodebuild output (hy3d CLI with bundled Metal kernels)
 .xcbuild/
-__pycache__/

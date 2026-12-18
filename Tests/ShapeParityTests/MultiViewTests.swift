@@ -1,0 +1,144 @@
+import XCTest
+import CoreGraphics
+import MLX
+import Hy3DMLX
+
+/// Multi-view (Hunyuan3D-2mv): view embedding, view naming, image-sheet layout / order / label
+/// parsing and splitting (pure logic, always run), plus checkpoint parity against the official
+/// PyTorch dump (`parity/dump_mv_fixture.py` → `shape_mv_fixture.safetensors`; skipped if absent;
+/// weights from `HY3D_SHAPE_MV` or `<fixtures>/shape-mv`).
+final class MultiViewTests: XCTestCase {
+
+    // MARK: view embedding + names
+
+    func testViewEmbeddingMatchesNumpyFormula() {
+        let d = 1536, half = d / 2
+        let e = ViewEmbedding.sincos(hidden: d)
+        XCTAssertEqual(e.count, 4 * d)
+        for i in 0 ..< half {                                       // view 0: sin 0 = 0, cos 0 = 1
+            XCTAssertEqual(e[i], 0); XCTAssertEqual(e[half + i], 1)
+        }
+        for m in 1 ..< 4 {
+            for i in [0, 1, 100, half - 1] {
+                let w = 1.0 / pow(10000.0, Double(i) / Double(half))
+                XCTAssertEqual(Double(e[m * d + i]), sin(Double(m) * w), accuracy: 1e-6)
+                XCTAssertEqual(Double(e[m * d + half + i]), cos(Double(m) * w), accuracy: 1e-6)
+            }
+        }
+        XCTAssertEqual(ViewEmbedding.row(.back, hidden: d).shape, [1, 1, d])
+    }
+
+    func testViewSlotOrderAndNames() {
+        XCTAssertEqual(ViewSlot.allCases.map(\.rawValue), [0, 1, 2, 3])
+        XCTAssertEqual(ViewSlot.allCases.map(\.name), ["front", "left", "back", "right"])
+        XCTAssertEqual(ViewSlot(name: "Rear"), .back)
+        XCTAssertEqual(ViewSlot(name: "l"), .left)
+        XCTAssertNil(ViewSlot(name: "top"))
+    }
+
+    // MARK: sheets
+
+    func testLayoutGuessAndCells() {
+        XCTAssertEqual(SheetLayout.guess(width: 1000, height: 1000), .grid2x2)
+        XCTAssertEqual(SheetLayout.guess(width: 2000, height: 500), .row1x4)
+        XCTAssertEqual(SheetLayout.guess(width: 500, height: 2000), .column4x1)
+        let cells = ImageSheet.cells(for: .grid2x2, width: 100, height: 80)
+        XCTAssertEqual(cells.count, 4)
+        XCTAssertEqual(cells[1], CGRect(x: 50, y: 0, width: 50, height: 40))   // reading order
+        XCTAssertEqual(ImageSheet.cells(for: .row1x4, width: 400, height: 100)[3].minX, 300)
+        XCTAssertEqual(ImageSheet.cells(for: .column4x1, width: 100, height: 400)[2].minY, 200)
+    }
+
+    func testParseOrder() throws {
+        XCTAssertEqual(try ImageSheet.parseOrder("back, front,-,left"), [.back, .front, nil, .left])
+        XCTAssertEqual(try ImageSheet.parseOrder("front,right", count: 2), [.front, .right])
+        XCTAssertThrowsError(try ImageSheet.parseOrder("front,right"))   // must name every cell ("-" skips)
+        XCTAssertThrowsError(try ImageSheet.parseOrder("front,front"))
+        XCTAssertThrowsError(try ImageSheet.parseOrder("front,top"))
+    }
+
+    func testLabelWords() {
+        XCTAssertEqual(ImageSheet.slot(forLabel: "FRONT VIEW"), .front)
+        XCTAssertEqual(ImageSheet.slot(forLabel: "Left side"), .left)
+        XCTAssertEqual(ImageSheet.slot(forLabel: "rear"), .back)
+        XCTAssertEqual(ImageSheet.slot(forLabel: "Right"), .right)
+        XCTAssertNil(ImageSheet.slot(forLabel: "Frontier"))          // whole words only
+        XCTAssertNil(ImageSheet.slot(forLabel: "front and back"))    // ambiguous
+        XCTAssertNil(ImageSheet.slot(forLabel: "Figure 1"))
+    }
+
+    /// Synthetic 2×2 sheet: a white background with a dark object of a different size in each cell
+    /// plus a thin frame line around each cell. Each extracted view must be a tight cut-out of its
+    /// own cell's object (frame line and background removed, aspect ratio kept).
+    func testSplitWithExplicitOrderCutsOutEachObject() throws {
+        let w = 400, h = 400
+        let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        let sizes = [(60, 120), (80, 100), (40, 140), (100, 60)]       // reading order (top-left first)
+        for (i, s) in sizes.enumerated() {
+            let cx = (i % 2) * 200, cyTop = (i / 2) * 200
+            let cell = CGRect(x: cx, y: h - cyTop - 200, width: 200, height: 200)   // CG is y-up
+            ctx.setStrokeColor(CGColor(red: 0.6, green: 0.6, blue: 0.6, alpha: 1))
+            ctx.setLineWidth(2)
+            ctx.stroke(cell.insetBy(dx: 3, dy: 3))
+            ctx.setFillColor(CGColor(red: 0.15, green: 0.2, blue: 0.5, alpha: 1))
+            ctx.fill(CGRect(x: cell.midX - CGFloat(s.0) / 2, y: cell.midY - CGFloat(s.1) / 2,
+                            width: CGFloat(s.0), height: CGFloat(s.1)))
+        }
+        let sheet = ctx.makeImage()!
+        let split = try ImageSheet.split(image: sheet, layout: .grid2x2,
+                                         order: [.back, .front, .right, .left], ocr: false)
+        XCTAssertEqual(split.views.map(\.slot).sorted(), [.front, .left, .back, .right])
+        let bySlot = Dictionary(uniqueKeysWithValues: split.views.map { ($0.slot, $0.image) })
+        for (slot, s) in zip([ViewSlot.back, .front, .right, .left], sizes) {
+            let img = try XCTUnwrap(bySlot[slot])
+            let aspect = Double(img.width) / Double(img.height), want = Double(s.0) / Double(s.1)
+            XCTAssertEqual(aspect, want, accuracy: 0.12, "\(slot.name): \(img.width)x\(img.height)")
+            XCTAssertLessThan(img.width, 150, "\(slot.name) crop kept the cell frame")
+        }
+    }
+
+    func testUnlabeledSheetWithoutOrderNeedsOrder() {
+        let ctx = CGContext(data: nil, width: 400, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 100))
+        ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+        for i in 0 ..< 4 { ctx.fill(CGRect(x: i * 100 + 35, y: 25, width: 30, height: 50)) }
+        XCTAssertThrowsError(try ImageSheet.split(image: ctx.makeImage()!, layout: .row1x4, order: nil, ocr: true)) {
+            guard case SheetError.orderNeeded = $0 else { return XCTFail("expected orderNeeded, got \($0)") }
+        }
+    }
+
+    // MARK: checkpoint parity (official PyTorch dump)
+
+    private func mvWeights() throws -> URL {
+        let base = ProcessInfo.processInfo.environment["HY3D_SHAPE_MV"]
+            ?? (FixtureStore().dir as NSString).appendingPathComponent("shape-mv")
+        let file = (base as NSString).appendingPathComponent("model.fp16.safetensors")
+        guard FileManager.default.fileExists(atPath: file) else { throw XCTSkip("mv weights not present: \(file)") }
+        return URL(fileURLWithPath: file)
+    }
+
+    // fp16 (the shipping dtype; fp32 needs ~10 GB, see `hy3d parity-mv` for the fp32 panel):
+    // conditioning on the official preprocessed pixels: cos ≥ 0.9999 (measured 0.9999942)
+    // DiT forward on the official inputs: cos ≥ 0.9999 (measured 0.9999954)
+    func testMultiViewConditioningAndDiTParity() throws {
+        let f = try FixtureStore().require("shape_mv_fixture.safetensors")
+        let gen = try ShapeGenerator(weightsURL: try mvWeights(), dtype: .float16)
+        XCTAssertTrue(gen.isMultiView)
+        let idx = f["view_idxs"]!.asArray(Int32.self)
+        var views: [(slot: ViewSlot, pixels: MLXArray)] = []
+        for (i, v) in idx.enumerated() { views.append((ViewSlot(rawValue: Int(v))!, f["pixels_\(i)"]!.asType(.float16))) }
+        let cond = try XCTUnwrap(try gen.conditioner().encodeViews(views))
+        let cc = Metric.cosine(cond, f["cond"]!)
+        XCTAssertGreaterThanOrEqual(cc, 0.9999, "mv cond cosine \(cc)")
+        let h = { (k: String) in f[k]!.asType(.float16) }
+        let v = gen.dit(h("x"), f["t"]!, h("cond"), guidance: f["guidance"]!)   // as `hy3d parity-mv --dtype fp16`
+        let cd = Metric.cosine(v, f["v"]!)
+        XCTAssertGreaterThanOrEqual(cd, 0.9999, "mv DiT cosine \(cd)")
+    }
+}
