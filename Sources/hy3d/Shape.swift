@@ -476,7 +476,14 @@ enum MeshFiles {
             }
             try d.write(to: url)
         case "ply":
-            var d = Data("ply\nformat binary_little_endian 1.0\nelement vertex \(mesh.vertices.count)\nproperty float x\nproperty float y\nproperty float z\nelement face \(mesh.faces.count)\nproperty list uchar uint vertex_indices\nend_header\n".utf8)
+            let header = [
+                "ply", "format binary_little_endian 1.0",
+                "element vertex \(mesh.vertices.count)",
+                "property float x", "property float y", "property float z",
+                "element face \(mesh.faces.count)",
+                "property list uchar uint vertex_indices", "end_header", "",
+            ].joined(separator: "\n")
+            var d = Data(header.utf8)
             for v in mesh.vertices { appendF(&d, v.x); appendF(&d, v.y); appendF(&d, v.z) }
             for f in mesh.faces { d.append(3); appendU32(&d, f.0); appendU32(&d, f.1); appendU32(&d, f.2) }
             try d.write(to: url)

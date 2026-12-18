@@ -25,4 +25,3 @@ def load(path):
     ct = js["accessors"][prim["indices"]]["componentType"]
     F = acc(prim["indices"], np.uint32 if ct == 5125 else np.uint16, 1).reshape(-1, 3).astype(np.int64)
     return V.astype(np.float32), F
-

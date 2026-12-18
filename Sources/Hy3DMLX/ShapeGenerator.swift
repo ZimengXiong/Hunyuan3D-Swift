@@ -222,10 +222,10 @@ public final class ShapeGenerator {
             d[k] = wq
             d["\(k).scales"] = scales
             if let biases { d["\(k).biases"] = biases }
-            if i % 16 == 15 { MLX.GPU.clearCache() }
+            if i % 16 == 15 { MLX.Memory.clearCache() }
         }
         eval(Array(d.values))
-        MLX.GPU.clearCache()
+        MLX.Memory.clearCache()
     }
 
     static func quantizeWeights(_ d: [String: MLXArray], bits: Int, group: Int,
