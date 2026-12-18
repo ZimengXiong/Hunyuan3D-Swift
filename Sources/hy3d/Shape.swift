@@ -79,6 +79,8 @@ func resolveModelSlot(_ name: String) -> (slug: String, dir: URL?) {
     case "small", "mini", "shape-small": slug = "shape-small"
     case "large", "turbo", "shape-large": slug = "shape-large"
     case "mv", "multiview", "multi-view", "mv-turbo", "shape-mv": slug = "shape-mv"
+    case "mv-fast", "shape-mv-fast": slug = "shape-mv-fast"
+    case "mv-std", "mv-standard", "shape-mv-std": slug = "shape-mv-std"
     default: slug = name
     }
     var roots: [URL] = []
@@ -238,6 +240,7 @@ private func runShape(_ args: Args, rep: Reporter) throws {
     }
     let weights = wURL!
     let isMV = ShapeGenerator.isMultiViewCheckpoint(weights)
+    let cfg = ShapeGenerator.checkpointUsesCFG(weights)
     if multi && !isMV {
         throw ShapeCLIError(code: "model_incompatible", exit: .usage,
                             message: "\(weights.deletingLastPathComponent().lastPathComponent) is a single-view checkpoint; multi-view input needs --model mv")
@@ -250,14 +253,14 @@ private func runShape(_ args: Args, rep: Reporter) throws {
     let viewCount = multi ? inputs.views.count : 1
     let ckptBytes = (try? FileManager.default.attributesOfItem(atPath: weights.path)[.size] as? UInt64) ?? 5_000_000_000
     var lowMemory = args.flag("low-memory")
-    let need = MemoryBudget.estimateShapeRunBytes(checkpointBytes: ckptBytes, quantize: quantize, views: viewCount, lowMemory: lowMemory)
+    let need = MemoryBudget.estimateShapeRunBytes(checkpointBytes: ckptBytes, quantize: quantize, views: viewCount, lowMemory: lowMemory, cfg: cfg)
     let avail = MemoryBudget.availableBytes()
     if !lowMemory && need > avail && !args.flag("no-auto-low-memory") {
         lowMemory = true
         rep.info("available memory \(MemoryBudget.gb(avail)) < estimated \(MemoryBudget.gb(need)); enabling low-memory mode",
                  ["event": "low_memory_enabled"])
     }
-    let needLow = MemoryBudget.estimateShapeRunBytes(checkpointBytes: ckptBytes, quantize: quantize, views: viewCount, lowMemory: true)
+    let needLow = MemoryBudget.estimateShapeRunBytes(checkpointBytes: ckptBytes, quantize: quantize, views: viewCount, lowMemory: true, cfg: cfg)
     if needLow > MemoryBudget.physicalBytes {
         throw ShapeCLIError(code: "insufficient_memory", exit: .memory,
                             message: "this run needs ~\(MemoryBudget.gb(needLow)) but the Mac has \(MemoryBudget.gb(MemoryBudget.physicalBytes)); try --quantize 8")
@@ -272,7 +275,7 @@ private func runShape(_ args: Args, rep: Reporter) throws {
               "quantize": quantize, "low_memory": lowMemory])
     let tLoad = Date()
     let gen = try ShapeGenerator(weightsURL: weights, quantize: quantize, lowMemory: lowMemory)
-    let steps = args.int("steps") ?? (gen.dit.guidanceEmbed ? (isMV ? 5 : 8) : 30)
+    let steps = args.int("steps") ?? gen.defaultSteps
     rep.info(String(format: "loaded in %.1fs  steps=%d guidance=%.1f octree=%d seed=%llu views=%@",
                     -tLoad.timeIntervalSinceNow, steps, guidance, resolution, seed,
                     multi ? inputs.views.sorted { $0.slot < $1.slot }.map(\.slot.name).joined(separator: ",") : "single"),

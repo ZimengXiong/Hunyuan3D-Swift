@@ -4,6 +4,33 @@
 `hunyuan3d-dit-v2-mv-turbo`, 1.1B distilled) natively in MLX Swift. It is the official checkpoint
 used as-is: no conversion, no Python at runtime, no collage of views into one image.
 
+## Checkpoints
+
+Tencent publishes three multi-view checkpoints of the same 1.1B network (4.9 GB each, no smaller
+variant). All three load as-is; the sampler follows each `config.yaml`:
+
+| `--model` | subfolder | guidance | scheduler | default steps |
+|---|---|---|---|---|
+| `mv` (`mv-turbo`) | `hunyuan3d-dit-v2-mv-turbo` | embedded (distilled) | ConsistencyFlowMatch, pcm 100 | 5 |
+| `mv-fast` | `hunyuan3d-dit-v2-mv-fast` | embedded (distilled) | FlowMatchEuler | 30 |
+| `mv-std` | `hunyuan3d-dit-v2-mv` | classifier-free (cond + uncond batch) | FlowMatchEuler | 30 |
+
+The schedule is read from the config's scheduler target, not inferred from `guidance_embed`
+(mv-fast is guidance-distilled but flow-match).
+
+Measured on the M2 16 GB, front + left + back, seed 12345, octree 256, default steps (low-memory
+mode was switched on automatically for fast and standard):
+
+| model | denoise | total | MLX peak | side IoU vs left view | Chamfer vs turbo |
+|---|---|---|---|---|---|
+| mv-turbo, 5 steps | 62 s | 98 s | 6.38 GB | 0.875 | |
+| mv-fast, 30 steps | 358 s | 396 s | 4.11 GB | 0.835 | 0.010 |
+| mv-std, 30 steps (CFG) | 714 s | 752 s | 4.60 GB | 0.777 | 0.013 |
+
+All three give clean meshes (0 non-manifold edges, no NaN) that clearly use the extra views
+(front-only: 0.50). On this object the slower checkpoints were not better by these measures, so
+turbo is the default; fast and standard are there for objects where turbo's 5 steps lose detail.
+
 ## What the model expects
 
 | | |

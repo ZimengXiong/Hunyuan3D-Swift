@@ -125,7 +125,7 @@ func printUsage() {
     hy3d — Hunyuan3D shape + paint, native MLX-Swift.
 
     USAGE:
-      hy3d shape    [<image.png>] -o <out.glb|obj|stl|ply> (--weights <dir> | --model small|large|mv|auto)
+      hy3d shape    [<image.png>] -o <out.glb|obj|stl|ply> (--weights <dir> | --model small|large|mv|mv-fast|mv-std|auto)
                     [--front P] [--left P] [--back P] [--right P] [--views front=P,back=P,...]
                     [--sheet P [--layout auto|2x2|1x4|4x1] [--order auto|front,left,back,right] [--no-ocr]]
                     [--save-views <dir>] [--steps N] [--guidance F] [--octree N] [--quantize 4|8]
@@ -151,8 +151,10 @@ func printUsage() {
       • Multi-view (Hunyuan3D-2mv): views are front, left, back, right. "left" is the view in which
         the object's front points to the LEFT of the image (front rotated 90° clockwise, seen from
         above); "right" is the opposite. Any 1-4 views. A positional image with views = the front.
-      • Shape-only output; --octree defaults to 256 (conservative). Steps default to 5 for mv-turbo,
-        8 for 2.0-turbo, 30 for 2mini.
+      • Multi-view models: mv (= mv-turbo, 5 steps), mv-fast (guidance-distilled, 30 steps),
+        mv-std (classifier-free guidance, 30 steps, slowest, highest fidelity).
+      • Shape-only output; --octree defaults to 256 (conservative). Steps default to the
+        checkpoint's scheduler: 5 for mv-turbo, 8 for 2.0-turbo, 30 for flow-match models.
       • --json prints one JSON object per line (events: info, loading, loaded, progress, result,
         error, cancelled). Exit codes: 0 ok, 1 failed, 2 usage, 3 weights missing, 4 bad input /
         sheet needs --order, 5 memory, 130 cancelled.

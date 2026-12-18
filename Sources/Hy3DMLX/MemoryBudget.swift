@@ -49,12 +49,13 @@ public enum MemoryBudget {
     /// Rough resident need of a shape run: weights (fp16 file size, scaled for quantization, DINO
     /// dropped in low-memory mode) + activations (grows with conditioning tokens) + decode headroom.
     public static func estimateShapeRunBytes(checkpointBytes: UInt64, quantize: Int, views: Int,
-                                             lowMemory: Bool) -> UInt64 {
+                                             lowMemory: Bool, cfg: Bool = false) -> UInt64 {
         let qScale: Double = quantize == 4 ? 0.35 : (quantize == 8 ? 0.6 : 1.0)
         let dinoShare = 0.46                                   // DINOv2-giant ≈ 46% of a 2.0/2mv file
         var weights = Double(checkpointBytes) * qScale
         if lowMemory { weights -= Double(checkpointBytes) * dinoShare * qScale * 0.5 } // only resident while encoding
-        let activations = 0.9e9 + Double(max(views, 1)) * 0.25e9
+        // DiT activations scale with cond tokens; CFG doubles the batch (cond + uncond).
+        let activations = (0.9e9 + Double(max(views, 1)) * 0.25e9) * (cfg ? 1.8 : 1.0)
         let decode = lowMemory ? 0.6e9 : 1.0e9
         return UInt64(weights + activations + decode)
     }

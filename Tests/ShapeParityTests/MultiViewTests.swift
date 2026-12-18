@@ -36,6 +36,44 @@ final class MultiViewTests: XCTestCase {
         XCTAssertNil(ViewSlot(name: "top"))
     }
 
+    /// The three official 2mv configs differ only in guidance embedding and scheduler; the
+    /// sampler must follow the config, not infer the schedule from guidance_embed (mv-fast is
+    /// guidance-distilled yet flow-match).
+    func testSchedulerAndGuidanceFollowConfig() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mvcfg-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func config(_ name: String, guidanceEmbed: Bool, scheduler: String, pcm: Bool) throws -> URL {
+            let d = dir.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+            let text = """
+            model:
+              target: hy3dgen.shapegen.models.Hunyuan3DDiT
+              params:
+                depth: 16
+                depth_single_blocks: 32
+                num_latents: 3072
+            \(guidanceEmbed ? "    guidance_embed: true\n" : "")
+            conditioner:
+              params:
+                main_image_encoder:
+                  type: DinoImageEncoderMV # dino large
+            scheduler:
+              target: hy3dgen.shapegen.schedulers.\(scheduler)
+              params:
+                num_train_timesteps: 1000
+            \(pcm ? "    pcm_timesteps: 100\n" : "")
+            """
+            try text.write(to: d.appendingPathComponent("config.yaml"), atomically: true, encoding: .utf8)
+            return d.appendingPathComponent("model.fp16.safetensors")
+        }
+        let std = try config("mv", guidanceEmbed: false, scheduler: "FlowMatchEulerDiscreteScheduler", pcm: false)
+        let fast = try config("mv-fast", guidanceEmbed: true, scheduler: "FlowMatchEulerDiscreteScheduler", pcm: false)
+        let turbo = try config("mv-turbo", guidanceEmbed: true, scheduler: "ConsistencyFlowMatchEulerDiscreteScheduler", pcm: true)
+        for u in [std, fast, turbo] { XCTAssertTrue(ShapeGenerator.isMultiViewCheckpoint(u)) }
+        XCTAssertEqual([std, fast, turbo].map(ShapeGenerator.checkpointUsesCFG), [true, false, false])
+        XCTAssertEqual([std, fast, turbo].map(ShapeGenerator.checkpointUsesConsistency), [false, false, true])
+    }
+
     // MARK: sheets
 
     func testLayoutGuessAndCells() {

@@ -11,6 +11,15 @@ public final class ShapeGenerator {
     public let numLatents: Int
     /// The checkpoint carries a `DinoImageEncoderMV` conditioner (Hunyuan3D-2mv family).
     public let isMultiView: Bool
+    /// Sampling schedule from the checkpoint's config: ConsistencyFlowMatch (turbo / PCM
+    /// distilled, few steps) or plain FlowMatchEuler (standard and guidance-distilled "fast").
+    public let usesConsistencyScheduler: Bool
+    private let pcmTimesteps: Int
+    /// Classifier-free guidance runs the DiT on a cond + uncond batch (2× compute per step);
+    /// guidance-distilled checkpoints (fast / turbo) take guidance as an input token instead.
+    public var usesCFG: Bool { !dit.guidanceEmbed }
+    /// Official step count for this checkpoint family: turbo 5 (mv) / 8 (2.0); flow-match 30.
+    public var defaultSteps: Int { usesConsistencyScheduler ? (isMultiView ? 5 : 8) : 30 }
     /// Low-memory mode: the DINOv2 conditioner (~2.3 GB fp16) is dropped right after the views
     /// are encoded and lazily re-read from the checkpoint on the next run, so it is never resident
     /// during denoise / decode. Costs a few seconds of reload per run.
@@ -63,6 +72,8 @@ public final class ShapeGenerator {
         self.vae = VAE(weights: vw, scaleFactor: cfg?.scaleFactor ?? 1.0188137)
         self.numLatents = cfg?.numLatents ?? numLatents
         self.isMultiView = cfg?.conditioner == "DinoImageEncoderMV"
+        self.usesConsistencyScheduler = cfg?.consistency ?? (cfg?.guidanceEmbed ?? false)
+        self.pcmTimesteps = cfg?.pcmTimesteps ?? 100
         self.lowMemory = lowMemory
         self.weightsURL = weightsURL
         self.dtype = dtype
@@ -95,6 +106,9 @@ public final class ShapeGenerator {
     struct ModelConfig {
         let depth: Int; let depthSingle: Int; let guidanceEmbed: Bool; let numLatents: Int
         let scaleFactor: Float; let conditioner: String?
+        /// nil when the config names no scheduler (older bundles): fall back to guidance_embed.
+        var consistency: Bool? = nil
+        var pcmTimesteps: Int? = nil
     }
 
     /// Parse the per-model shape params from the checkpoint's sibling `config.yaml`
@@ -117,14 +131,30 @@ public final class ShapeGenerator {
               let ds = value("depth_single_blocks").flatMap({ Int($0) }),
               let nl = value("num_latents").flatMap({ Int($0) }) else { return nil }
         let sf = value("scale_factor").flatMap { Float($0) } ?? 1.0188137142395404
-        return ModelConfig(depth: d, depthSingle: ds,
-                           guidanceEmbed: value("guidance_embed")?.lowercased() == "true",
-                           numLatents: nl, scaleFactor: sf, conditioner: value("type"))
+        var c = ModelConfig(depth: d, depthSingle: ds,
+                            guidanceEmbed: value("guidance_embed")?.lowercased() == "true",
+                            numLatents: nl, scaleFactor: sf, conditioner: value("type"))
+        if text.contains("ConsistencyFlowMatchEulerDiscreteScheduler") { c.consistency = true }
+        else if text.contains("FlowMatchEulerDiscreteScheduler") { c.consistency = false }
+        c.pcmTimesteps = value("pcm_timesteps").flatMap { Int($0) }
+        return c
     }
 
     /// Whether the checkpoint next to `weightsURL` is a multi-view (2mv) model, without loading it.
     public static func isMultiViewCheckpoint(_ weightsURL: URL) -> Bool {
         readConfig(weightsURL)?.conditioner == "DinoImageEncoderMV"
+    }
+
+    /// Whether the checkpoint samples with classifier-free guidance (no guidance embedding),
+    /// read from its config without loading it. Used for memory estimates.
+    public static func checkpointUsesCFG(_ weightsURL: URL) -> Bool {
+        !(readConfig(weightsURL)?.guidanceEmbed ?? false)
+    }
+
+    /// Whether the checkpoint samples with the consistency (turbo) schedule, from its config.
+    public static func checkpointUsesConsistency(_ weightsURL: URL) -> Bool {
+        guard let c = readConfig(weightsURL) else { return false }
+        return c.consistency ?? c.guidanceEmbed
     }
 
     /// Quantize the 2-D linear weights of a sub-model in place, skipping any path in `skip` and any
@@ -267,7 +297,8 @@ public final class ShapeGenerator {
         if isCancelled() { return nil }
         let pipe = Pipeline(dit: dit, vae: vae)
         let noise = Sampler.noise(numLatents: numLatents, seed: seed)
-        let sigmas = dit.guidanceEmbed ? Sampler.consistencySigmas(steps) : Sampler.flowMatchSigmas(steps)
+        let sigmas = usesConsistencyScheduler ? Sampler.consistencySigmas(steps, pcmTimesteps: pcmTimesteps)
+                                              : Sampler.flowMatchSigmas(steps)
         // Decode a coarse preview from the in-progress latent at a few steps (a meshable
         // surface emerges partway through denoising; earlier steps are skipped when empty).
         let previewSteps: Set<Int> = onPreview == nil ? []
