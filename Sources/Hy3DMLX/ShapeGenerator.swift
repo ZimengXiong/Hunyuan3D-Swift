@@ -38,8 +38,8 @@ public final class ShapeGenerator {
         return d
     }
 
-    /// Back-compat accessor for parity tooling (traps only if the checkpoint vanished mid-run).
-    public var dino: DINOv2 { try! conditioner() }
+    /// Back-compat accessor for parity tooling; throws if the conditioner cannot be loaded.
+    public func dino() throws -> DINOv2 { try conditioner() }
 
     /// Load a checkpoint (single `.safetensors` + sibling `config.yaml`) and build DiT + VAE + DINOv2.
     /// Weights stay in their on-disk dtype (fp16) — upcasting to fp32 would double resident memory.
@@ -56,6 +56,31 @@ public final class ShapeGenerator {
             if k.hasPrefix("model.") { dw[String(k.dropFirst(6))] = w }
             else if k.hasPrefix("vae.") { vw[String(k.dropFirst(4))] = w }
         }
+        let depth = cfg?.depth ?? 8, depthSingle = cfg?.depthSingle ?? 16
+        let guidanceEmbed = cfg?.guidanceEmbed ?? false
+        // DiT / DINOv2 / VAE look weights up with force-unwraps; check the structure first (key
+        // presence is the same for fp16 and quantized files) so a wrong folder (paint weights, a
+        // truncated file, a config for another model) fails fast with an error.
+        func has(_ d: [String: MLXArray], _ k: String) -> Bool { d[k] != nil || d[k + ".scales"] != nil }
+        var missing = ["latent_in.weight", "final_layer.linear.weight",
+                       "double_blocks.\(depth - 1).img_attn.qkv.weight",
+                       "single_blocks.\(depthSingle - 1).linear1.weight"].filter { !has(dw, $0) }
+        if guidanceEmbed {
+            missing += ["guidance_in.in_layer.weight", "guidance_in.out_layer.weight"].filter { !has(dw, $0) }
+        }
+        // Config smaller than the checkpoint would silently drop trailing blocks.
+        if cfg != nil {
+            missing += ["double_blocks.\(depth).img_attn.qkv.weight", "single_blocks.\(depthSingle).linear1.weight"]
+                .filter { has(dw, $0) }.map { "unexpected \($0)" }
+        }
+        let condKey = Self.condPrefix + "embeddings.patch_embeddings.projection.weight"
+        if weights[condKey] == nil { missing.append(condKey) }
+        missing += ["post_kl.weight", "geo_decoder.query_proj.weight", "transformer.resblocks.0.attn.c_qkv.weight"]
+            .filter { !has(vw, $0) }.map { "vae.\($0)" }
+        if !missing.isEmpty {
+            throw ShapeCheckpointError.invalid(weightsURL.deletingLastPathComponent().lastPathComponent,
+                                               missing: missing)
+        }
         // Only the conditioner is still read from `weights`; holding the DiT/VAE entries here
         // too would keep their fp16 buffers alive after quantization.
         weights = weights.filter { $0.key.hasPrefix(Self.condPrefix) }
@@ -66,8 +91,8 @@ public final class ShapeGenerator {
             Self.quantizeInPlace(&dw, bits: quantize, group: group,
                 skip: ["latent_in", "time_in", "cond_in", "guidance_in", "final_layer", "x_embedder"])
         }
-        self.dit = DiT(weights: dw, depth: cfg?.depth ?? 8, depthSingle: cfg?.depthSingle ?? 16,
-                       guidanceEmbed: cfg?.guidanceEmbed ?? false, bits: bits, groupSize: group)
+        self.dit = DiT(weights: dw, depth: depth, depthSingle: depthSingle,
+                       guidanceEmbed: guidanceEmbed, bits: bits, groupSize: group)
         // The ShapeVAE scale_factor is per-checkpoint (2mini 1.0188…, the 2.0 / 2mv family 0.99909…).
         self.vae = VAE(weights: vw, scaleFactor: cfg?.scaleFactor ?? 1.0188137)
         self.numLatents = cfg?.numLatents ?? numLatents
@@ -121,8 +146,7 @@ public final class ShapeGenerator {
                 let line = raw.trimmingCharacters(in: .whitespaces)
                 if line.hasPrefix("\(key):") {
                     let v = line.dropFirst(key.count + 1)
-                    let noComment = v.split(separator: "#", maxSplits: 1).first.map(String.init) ?? ""
-                    return noComment.trimmingCharacters(in: .whitespaces)
+                    return Self.unquote(Self.stripComment(String(v)).trimmingCharacters(in: .whitespaces))
                 }
             }
             return nil
@@ -138,6 +162,33 @@ public final class ShapeGenerator {
         else if text.contains("FlowMatchEulerDiscreteScheduler") { c.consistency = false }
         c.pcmTimesteps = value("pcm_timesteps").flatMap { Int($0) }
         return c
+    }
+
+    /// Strip one matching pair of outer single or double quotes from a scalar value.
+    static func unquote(_ s: String) -> String {
+        guard s.count >= 2, let f = s.first, f == s.last, f == "\"" || f == "'" else { return s }
+        return String(s.dropFirst().dropLast())
+    }
+
+    /// Strip a YAML `#` comment only when the `#` is outside single or double quotes.
+    static func stripComment(_ s: String) -> String {
+        var out = ""
+        var quote: Character?
+        var escaped = false
+        for ch in s {
+            if let q = quote {
+                out.append(ch)
+                if escaped { escaped = false }
+                else if ch == "\\" { escaped = true }
+                else if ch == q { quote = nil }
+            } else if ch == "#" {
+                break
+            } else {
+                out.append(ch)
+                if ch == "\"" || ch == "'" { quote = ch }
+            }
+        }
+        return out
     }
 
     /// Whether the checkpoint next to `weightsURL` is a multi-view (2mv) model, without loading it.
@@ -207,19 +258,26 @@ public final class ShapeGenerator {
         public var faces = 0
     }
     public private(set) var lastRunStats = RunStats()
+    /// Error from the most recent single-view `generate(image:)` that returned nil because of a
+    /// failure (not cancellation); cleared at the start of each run.
+    public private(set) var lastError: Error?
 
     /// Full on-device pipeline: photo -> watertight mesh. For a multi-view checkpoint a single
     /// image is conditioned as the front view (exactly what the official MV pipeline does with
     /// `{"front": image}`). `isCancelled` is polled per view / denoise step / stage boundary.
-    public func generate(image: CGImage, steps: Int = 30, guidance: Float = 5.0,
+    public func generate(image: CGImage, steps: Int? = nil, guidance: Float = 5.0,
                          seed: UInt64 = 0, resolution: Int = 256, octree: Bool = true,
                          isCancelled: () -> Bool = { false },
                          onPreview: ((Mesh) -> Void)? = nil,
                          onProgress: ((Progress) -> Void)? = nil) -> Mesh? {
+        let steps = steps ?? defaultSteps
+        lastError = nil
         if isMultiView {
-            return try? generate(views: [ViewImage(slot: .front, image: image)], steps: steps,
-                                 guidance: guidance, seed: seed, resolution: resolution, octree: octree,
-                                 isCancelled: isCancelled, onPreview: onPreview, onProgress: onProgress)
+            do {
+                return try generate(views: [ViewImage(slot: .front, image: image)], steps: steps,
+                                    guidance: guidance, seed: seed, resolution: resolution, octree: octree,
+                                    isCancelled: isCancelled, onPreview: onPreview, onProgress: onProgress)
+            } catch { lastError = error; return nil }
         }
         let t0 = Date()
         MLX.Memory.peakMemory = 0
@@ -227,12 +285,11 @@ public final class ShapeGenerator {
         if isCancelled() { return nil }
         onProgress?(.init(stage: "Conditioning image", fraction: 0.05))
         // Turbo/distilled models embed guidance and skip CFG → conditional embedding only.
-        guard let enc = try? conditioner() else { return nil }
-        let embed = enc(pix)
-        let cond = dit.guidanceEmbed ? embed : concatenated([embed, enc.unconditional(1)], axis: 0)
-        eval(cond)
-        releaseConditionerIfLowMemory()
-        var stats = RunStats(views: 1, condTokens: embed.dim(1),
+        let encoded: (cond: MLXArray, tokens: Int)?
+        do { encoded = try encodeSingle(pix) } catch { lastError = error; releaseConditionerIfLowMemory(); return nil }
+        releaseConditionerIfLowMemory()            // the encoder reference died with encodeSingle
+        guard let (cond, tokens) = encoded else { return nil }
+        var stats = RunStats(views: 1, condTokens: tokens,
                              conditioningSeconds: -t0.timeIntervalSinceNow)
         return run(cond: cond, stats: &stats, t0: t0, steps: steps, guidance: guidance, seed: seed,
                    resolution: resolution, octree: octree, isCancelled: isCancelled,
@@ -244,13 +301,18 @@ public final class ShapeGenerator {
     /// view-embedded tokens are concatenated and fed to the unchanged DiT.
     /// Throws for invalid input (no views, duplicates, unreadable image, single-view checkpoint);
     /// returns nil on cancellation.
-    public func generate(views: [ViewImage], steps: Int = 5, guidance: Float = 5.0,
+    public func generate(views: [ViewImage], steps: Int? = nil, guidance: Float = 5.0,
                          seed: UInt64 = 0, resolution: Int = 256, octree: Bool = true,
                          isCancelled: () -> Bool = { false },
                          onPreview: ((Mesh) -> Void)? = nil,
                          onProgress: ((Progress) -> Void)? = nil) throws -> Mesh? {
         guard isMultiView else { throw MultiViewError.notMultiViewModel }
         guard !views.isEmpty else { throw MultiViewError.noViews }
+        var seen = Set<ViewSlot>()                 // validate before (re)loading the encoder
+        for v in views where !seen.insert(v.slot).inserted { throw MultiViewError.duplicateView(v.slot) }
+        let steps = steps ?? defaultSteps
+        // Low-memory mode frees the encoder on every exit (cancel and errors included).
+        defer { releaseConditionerIfLowMemory() }
         let t0 = Date()
         MLX.Memory.peakMemory = 0
         var pixels: [(slot: ViewSlot, pixels: MLXArray)] = []
@@ -282,6 +344,17 @@ public final class ShapeGenerator {
             pixels.append((v.slot, p))
         }
         return try conditioner().encodeViews(pixels)
+    }
+
+    /// Single-image conditioning in its own scope, so no strong DINO reference outlives it
+    /// (low-memory mode then really frees the encoder before denoising).
+    private func encodeSingle(_ pix: MLXArray) throws -> (cond: MLXArray, tokens: Int)? {
+        let enc = try conditioner()
+        let embed = enc(pix)
+        // Turbo/distilled models embed guidance and skip CFG → conditional embedding only.
+        let cond = dit.guidanceEmbed ? embed : concatenated([embed, enc.unconditional(1)], axis: 0)
+        eval(cond)
+        return (cond, embed.dim(1))
     }
 
     private func releaseConditionerIfLowMemory() {

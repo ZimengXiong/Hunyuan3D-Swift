@@ -11,7 +11,7 @@ final class ShapeParityTests: XCTestCase {
     /// Build DiT / VAE / DINOv2 from a checkpoint at fp32 (the fixtures are fp32).
     private func models(_ url: URL) throws -> (DiT, VAE, DINOv2) {
         let g = try ShapeGenerator(weightsURL: url, dtype: .float32)
-        return (g.dit, g.vae, g.dino)
+        return (g.dit, g.vae, try g.dino())
     }
 
     // §7: Shape DiT forward (mini) — cos ≥ 0.99999 (measured 1.0000000)

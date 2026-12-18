@@ -164,9 +164,12 @@ public enum ImageSheet {
                                useVisionFallback: Bool = true) -> CGImage? {
         let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
         let r = crop.integral.intersection(full)
-        guard r.width >= 8, r.height >= 8, let cell = image.cropping(to: r),
-              var px = RGBA8(cell) else { return nil }
+        guard r.width >= 8, r.height >= 8, let cell = image.cropping(to: r) else { return nil }
+        // Per-pixel work runs on a copy capped at 2048 px on the long side: a 100 MP sheet would
+        // otherwise allocate ~400 MB of RGBA per cell.
+        guard let analysis = downscaled(cell, maxSide: 2048), var px = RGBA8(analysis) else { return nil }
         let w = px.w, h = px.h
+        let sx = CGFloat(w) / CGFloat(cell.width), sy = CGFloat(h) / CGFloat(cell.height)
 
         // 1) foreground mask
         var mask: [UInt8]
@@ -174,7 +177,7 @@ public enum ImageSheet {
             mask = px.alphaMask(threshold: 128)
         } else {
             let (bg, uniform) = px.borderBackground()
-            if uniform < 0.6, useVisionFallback, let vm = visionMask(cell, w: w, h: h) {
+            if uniform < 0.6, useVisionFallback, let vm = visionMask(analysis, w: w, h: h) {
                 mask = vm
             } else {
                 mask = px.colorKeyMask(bg: bg, threshold: 28)
@@ -184,9 +187,13 @@ public enum ImageSheet {
         for t in textRects {
             let local = t.insetBy(dx: -t.width * 0.15 - 2, dy: -t.height * 0.25 - 2)
                 .offsetBy(dx: -r.minX, dy: -r.minY)
-                .intersection(CGRect(x: 0, y: 0, width: w, height: h))
-            guard !local.isNull, local.width > 0 else { continue }
-            for y in Int(local.minY) ..< Int(local.maxY) { for x in Int(local.minX) ..< Int(local.maxX) { mask[y * w + x] = 0 } }
+            guard !local.isNull, local.width > 0, local.height > 0,
+                  local.minX.isFinite, local.maxX.isFinite, local.minY.isFinite, local.maxY.isFinite else { continue }
+            // Clamp in CGFloat space first so a huge rect cannot trap in Int(_:).
+            let ax0 = Int(min(CGFloat(w), max(0, floor(local.minX * sx)))), ax1 = Int(min(CGFloat(w), max(0, ceil(local.maxX * sx))))
+            let ay0 = Int(min(CGFloat(h), max(0, floor(local.minY * sy)))), ay1 = Int(min(CGFloat(h), max(0, ceil(local.maxY * sy))))
+            guard ax1 > ax0, ay1 > ay0 else { continue }
+            for y in ay0 ..< ay1 { for x in ax0 ..< ax1 { mask[y * w + x] = 0 } }
         }
         // 3) keep the object: drop specks and thin border artefacts (grid lines, frame edges)
         mask = keepMainComponents(mask, w: w, h: h)
@@ -196,16 +203,62 @@ public enum ImageSheet {
         // 5) tight bbox + margin, alpha = mask
         var x0 = w, x1 = -1, y0 = h, y1 = -1
         for y in 0 ..< h { for x in 0 ..< w where mask[y * w + x] != 0 { x0 = min(x0, x); x1 = max(x1, x); y0 = min(y0, y); y1 = max(y1, y) } }
-        guard x1 >= x0, y1 >= y0, (x1 - x0 + 1) * (y1 - y0 + 1) >= 64 else { return nil }
+        let minArea = max(1, Int(64 * sx * sy))
+        guard x1 >= x0, y1 >= y0, (x1 - x0 + 1) * (y1 - y0 + 1) >= minArea else { return nil }
         let pad = max(2, Int(Double(max(x1 - x0, y1 - y0)) * 0.04))
         let bx0 = max(0, x0 - pad), by0 = max(0, y0 - pad), bx1 = min(w - 1, x1 + pad), by1 = min(h - 1, y1 + pad)
-        px.applyMask(mask)
-        return px.image(x0: bx0, y0: by0, x1: bx1, y1: by1)
+        if w == cell.width && h == cell.height {
+            px.applyMask(mask)
+            return px.image(x0: bx0, y0: by0, x1: bx1, y1: by1)
+        }
+        // The analysis buffer was downscaled: map the padded box back to the original cell and
+        // take the final pixels from it (capped at 2048 px so the output buffer stays bounded).
+        let ox0 = max(0, Int(floor(CGFloat(bx0) / sx)))
+        let oy0 = max(0, Int(floor(CGFloat(by0) / sy)))
+        let ox1 = min(cell.width - 1, Int(ceil(CGFloat(bx1 + 1) / sx)) - 1)
+        let oy1 = min(cell.height - 1, Int(ceil(CGFloat(by1 + 1) / sy)) - 1)
+        guard ox1 >= ox0, oy1 >= oy0 else { return nil }
+        let finalRect = CGRect(x: ox0, y: oy0, width: ox1 - ox0 + 1, height: oy1 - oy0 + 1)
+        guard let finalCell = cell.cropping(to: finalRect),
+              let capped = downscaled(finalCell, maxSide: 2048), var out = RGBA8(capped) else { return nil }
+        let fw = out.w, fh = out.h
+        let cw = ox1 - ox0 + 1, ch = oy1 - oy0 + 1
+        var outMask = [UInt8](repeating: 0, count: fw * fh)
+        for y in 0 ..< fh {
+            let fy = min(CGFloat(h - 1), max(0, (CGFloat(oy0) + (CGFloat(y) + 0.5) * CGFloat(ch) / CGFloat(fh)) * sy - 0.5))
+            let my0 = Int(fy), my1 = min(h - 1, my0 + 1), ty = Double(fy - CGFloat(my0))
+            for x in 0 ..< fw {
+                let fx = min(CGFloat(w - 1), max(0, (CGFloat(ox0) + (CGFloat(x) + 0.5) * CGFloat(cw) / CGFloat(fw)) * sx - 0.5))
+                let mx0 = Int(fx), mx1 = min(w - 1, mx0 + 1), tx = Double(fx - CGFloat(mx0))
+                let top = Double(mask[my0 * w + mx0]) + (Double(mask[my0 * w + mx1]) - Double(mask[my0 * w + mx0])) * tx
+                let bot = Double(mask[my1 * w + mx0]) + (Double(mask[my1 * w + mx1]) - Double(mask[my1 * w + mx0])) * tx
+                if top + (bot - top) * ty > 0.5 { outMask[y * fw + x] = 1 }
+            }
+        }
+        out.applyMask(outMask)
+        return out.image(x0: 0, y0: 0, x1: fw - 1, y1: fh - 1)
+    }
+
+    /// Downscale to at most `maxSide` pixels on the longest side; returns the image unchanged when
+    /// it already fits (or nil when a context cannot be created).
+    static func downscaled(_ img: CGImage, maxSide: Int) -> CGImage? {
+        let longest = max(img.width, img.height)
+        guard longest > maxSide else { return img }
+        let scale = CGFloat(maxSide) / CGFloat(longest)
+        let w = max(1, Int((CGFloat(img.width) * scale).rounded()))
+        let h = max(1, Int((CGFloat(img.height) * scale).rounded()))
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage()
     }
 
     /// One-call split used by the CLI: layout (or guess) → OCR → order (explicit, else OCR) → extract.
+    /// `isCancelled` is polled between cells (throws `CancellationError`).
     public static func split(image: CGImage, layout: SheetLayout? = nil, order: [ViewSlot?]? = nil,
-                             ocr: Bool = true) throws -> SheetSplit {
+                             ocr: Bool = true, isCancelled: () -> Bool = { false }) throws -> SheetSplit {
         let lay = layout ?? SheetLayout.guess(width: image.width, height: image.height)
         let (cells, labels) = detect(image: image, layout: lay, ocr: ocr)
         var warnings: [String] = []
@@ -219,15 +272,18 @@ public enum ImageSheet {
             assigned = det
             warnings.append("view order from OCR labels: \(detStr)")
         }
-        let textRects = labels.map(\.rect)
+        // Only erase view labels ("FRONT", "Left side"): other text may be printed on the object.
+        let textRects = labels.filter { $0.slot != nil }.map(\.rect)
         var views: [ViewImage] = []
         for (i, cell) in cells.enumerated() {
+            if isCancelled() { throw CancellationError() }
             guard i < assigned.count, let slot = assigned[i] else { continue }
             guard let img = extract(from: image, crop: cell.rect, excluding: textRects) else {
                 throw SheetError.emptyCell(i)
             }
             views.append(ViewImage(slot: slot, image: img))
         }
+        if isCancelled() { throw CancellationError() }
         return SheetSplit(layout: lay, cells: cells, labels: labels, views: views, warnings: warnings)
     }
 
@@ -332,18 +388,25 @@ struct RGBA8 {
     let w: Int, h: Int
 
     init?(_ img: CGImage) {
-        w = img.width; h = img.height
+        let w = img.width, h = img.height
+        guard w > 0, h > 0 else { return nil }
         var buf = [UInt8](repeating: 0, count: w * h * 4)
-        guard let ctx = CGContext(data: &buf, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        // The context may only use the buffer's pointer inside withUnsafeMutableBytes.
+        let drawn = buf.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                                      bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard drawn else { return nil }
         for i in 0 ..< w * h {                                   // un-premultiply
             let a = Int(buf[i * 4 + 3])
             if a > 0 && a < 255 {
                 for c in 0 ..< 3 { buf[i * 4 + c] = UInt8(min(255, Int(buf[i * 4 + c]) * 255 / a)) }
             }
         }
+        self.w = w; self.h = h
         px = buf
     }
 

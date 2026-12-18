@@ -64,6 +64,18 @@ public enum MultiViewError: Error, LocalizedError {
     }
 }
 
+/// A checkpoint folder that does not hold a Hunyuan3D shape model (wrong folder, truncated file,
+/// or a config for another model).
+public enum ShapeCheckpointError: Error, LocalizedError {
+    case invalid(String, missing: [String])
+    public var errorDescription: String? {
+        switch self {
+        case .invalid(let name, let missing):
+            return "\(name) is not a Hunyuan3D shape checkpoint (missing \(missing.prefix(3).joined(separator: ", ")))."
+        }
+    }
+}
+
 public enum ViewEmbedding {
     /// `get_1d_sincos_pos_embed_from_grid(hidden, arange(views))` — computed in float64 exactly
     /// like numpy, returned row-major [views, hidden] as float32 (torch `.float()`).

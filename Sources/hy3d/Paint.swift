@@ -5,19 +5,28 @@ import HunyuanPaintMLX
 
 // MARK: - hy3d paint
 
+let paintFlagNames: Set<String> = ["o", "output", "weights", "model", "res", "steps", "tex", "no-superres", "seed", "json"]
+
 func cmdPaint(_ args: Args) throws {
+    runReported(args) { _ in try runPaint(args) }
+}
+
+private func runPaint(_ args: Args) throws {
+    try rejectUnknownFlags(args, allowed: paintFlagNames)
+    let model = (args.str("model") ?? "rgb").lowercased()
+    guard ["rgb", "pbr"].contains(model) else { throw usageError("--model must be rgb or pbr") }
+    let res = try args.validatedInt(["res"], in: 64...2048) ?? 512
+    let steps = try args.validatedInt(["steps"], in: 1...200) ?? 15
+    let tex = try args.validatedInt(["tex"], in: 64...8192) ?? (model == "pbr" ? 4096 : 2048)
+    let seed = try args.validatedSeed()
+    let superRes = !args.flag("no-superres")
     guard args.positional.count >= 2 else {
-        throw CLIError("paint: usage: hy3d paint <mesh.glb|obj> <image.png> -o <out.glb> --weights <dir>")
+        throw usageError("paint: usage: hy3d paint <mesh.glb|obj> <image.png> -o <out.glb> --weights <dir>")
     }
     let meshPath = args.positional[0], imagePath = args.positional[1]
-    guard let out = args.str("o", "output") else { throw CLIError("paint: missing -o <out.glb>") }
-    guard let weights = args.str("weights") else { throw CLIError("paint: missing --weights <dir>") }
-    let model = (args.str("model") ?? "rgb").lowercased()
-    let res = args.int("res") ?? 512
-    let steps = args.int("steps") ?? 15
-    let tex = args.int("tex") ?? (model == "pbr" ? 4096 : 2048)
-    let superRes = !args.flag("no-superres")
-    if let seed = args.int("seed") { MLXRandom.seed(UInt64(seed)) }   // see note in `hy3d help`
+    guard let out = args.str("o", "output") else { throw usageError("paint: missing -o <out.glb>") }
+    guard let weights = args.str("weights") else { throw usageError("paint: missing --weights <dir>") }
+    if args.str("seed") != nil { MLXRandom.seed(seed) }   // see note in `hy3d help`
 
     let pipe = PaintPipeline(weightsRoot: weights, res: res, steps: steps, tex: tex, superRes: superRes)
     print("paint (\(model)): mesh=\(meshPath) image=\(imagePath) res=\(res) steps=\(steps) tex=\(tex) super-res=\(superRes)")
@@ -35,7 +44,7 @@ func cmdPaint(_ args: Args) throws {
                      baseColorPNG: r.albedoPNG, metallicRoughnessPNG: nil)
         print("paint: wrote \(out)")
     default:
-        throw CLIError("paint: --model must be rgb or pbr")
+        throw usageError("--model must be rgb or pbr")
     }
 }
 

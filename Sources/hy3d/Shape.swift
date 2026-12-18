@@ -10,7 +10,7 @@ import Hy3DMLX
 /// fixtures are fp32); the scale_factor audit fix flows through ShapeGenerator.
 func loadShapeModels(_ wURL: URL, dtype: DType = .float32) throws -> (DiT, VAE, DINOv2) {
     let g = try ShapeGenerator(weightsURL: wURL, dtype: dtype)
-    return (g.dit, g.vae, g.dino)
+    return (g.dit, g.vae, try g.dino())
 }
 
 // MARK: - hy3d shape
@@ -31,12 +31,45 @@ struct Reporter {
     let json: Bool
 
     func emit(_ obj: [String: Any]) {
-        guard json, let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
-              let s = String(data: data, encoding: .utf8) else { return }
-        print(s)
+        guard json else { return }
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+           let s = String(data: data, encoding: .utf8) {
+            print(s)
+        } else {
+            print(Self.minimalJSON(obj))
+        }
+    }
+    /// Fallback for values JSONSerialization rejects (e.g. a non-finite stat): never drop an event.
+    private static func minimalJSON(_ obj: [String: Any]) -> String {
+        func esc(_ s: String) -> String {
+            var out = ""
+            for ch in s.unicodeScalars {
+                switch ch {
+                case "\"": out += "\\\""
+                case "\\": out += "\\\\"
+                case "\n": out += "\\n"
+                case "\r": out += "\\r"
+                case "\t": out += "\\t"
+                default:
+                    if ch.value < 0x20 { out += String(format: "\\u%04x", ch.value) }
+                    else { out.unicodeScalars.append(ch) }
+                }
+            }
+            return out
+        }
+        var fields: [String] = []
+        let event = (obj["event"] as? String) ?? "info"
+        fields.append("\"event\":\"\(esc(event))\"")
+        for key in ["code", "message", "output", "format"] {
+            if let s = obj[key] as? String { fields.append("\"\(key)\":\"\(esc(s))\"") }
+        }
+        for key in ["vertices", "faces"] {
+            if let n = obj[key] as? Int { fields.append("\"\(key)\":\(n)") }
+        }
+        return "{" + fields.joined(separator: ",") + "}"
     }
     func info(_ message: String, _ extra: [String: Any] = [:]) {
-        if json { emit(["event": "info", "message": message].merging(extra) { a, _ in a }) }
+        if json { emit(["event": "info", "message": message].merging(extra) { _, new in new }) }
         else { print(message) }
     }
     func progress(_ stage: String, _ fraction: Float) {
@@ -54,21 +87,77 @@ struct Reporter {
 final class CancelFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var _reason: String?
+    private var signalHits = 0
     var reason: String? { lock.lock(); defer { lock.unlock() }; return _reason }
     var isSet: Bool { reason != nil }
-    func set(_ r: String) { lock.lock(); if _reason == nil { _reason = r }; lock.unlock() }
+    @discardableResult
+    func set(_ r: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if _reason != nil { return false }
+        _reason = r
+        return true
+    }
+    /// Returns true when this is the second signal and the process should exit immediately.
+    func noteSignal(_ r: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        signalHits += 1
+        if _reason == nil { _reason = r }
+        return signalHits >= 2
+    }
 }
 
 nonisolated(unsafe) private var signalSources: [DispatchSourceSignal] = []
 
-func installCancelHandlers(_ flag: CancelFlag) {
+func installCancelHandlers(_ flag: CancelFlag, json: Bool = false) {
     for sig in [SIGINT, SIGTERM] {
         signal(sig, SIG_IGN)
         let src = DispatchSource.makeSignalSource(signal: sig, queue: .global())
-        src.setEventHandler { flag.set(sig == SIGINT ? "interrupted" : "terminated") }
+        src.setEventHandler {
+            let reason = sig == SIGINT ? "interrupted" : "terminated"
+            if flag.noteSignal(reason) {
+                if json {
+                    FileHandle.standardOutput.write("{\"event\":\"cancelled\",\"reason\":\"\(reason)\"}\n".data(using: .utf8)!)
+                }
+                FileHandle.standardError.write("cancelled (\(reason))\n".data(using: .utf8)!)
+                exit(ExitCode.cancelled.rawValue)
+            }
+        }
         src.resume()
         signalSources.append(src)
     }
+}
+
+let shapeFlagNames: Set<String> = [
+    "o", "output", "format", "weights", "model", "front", "left", "back", "right", "views",
+    "sheet", "layout", "order", "save-views", "no-ocr", "steps", "guidance", "octree",
+    "resolution", "quantize", "seed", "low-memory", "no-auto-low-memory", "json",
+]
+let splitSheetFlagNames: Set<String> = ["o", "output", "layout", "order", "no-ocr", "json"]
+private let knownModelNames: Set<String> = [
+    "small", "mini", "shape-small", "large", "turbo", "shape-large",
+    "mv", "multiview", "multi-view", "mv-turbo", "shape-mv",
+    "mv-fast", "shape-mv-fast", "mv-std", "mv-standard", "shape-mv-std",
+]
+
+func throwIfCancelled(_ cancel: CancelFlag, rep: Reporter) throws {
+    guard let reason = cancel.reason else { return }
+    if reason == "memory_pressure" {
+        throw ShapeCLIError(code: "memory_pressure", exit: .memory,
+                            message: "cancelled under critical memory pressure; retry with --low-memory or --quantize 8, or close other apps")
+    }
+    rep.emit(["event": "cancelled", "reason": reason])
+    FileHandle.standardError.write("cancelled (\(reason))\n".data(using: .utf8)!)
+    exit(ExitCode.cancelled.rawValue)
+}
+
+/// Report a CancellationError: memory pressure maps to its own error, otherwise cancelled + exit 130.
+func failCancelled(_ cancel: CancelFlag, rep: Reporter) -> Never {
+    do { try throwIfCancelled(cancel, rep: rep) }
+    catch let e as ShapeCLIError { rep.fail(e) }
+    catch { /* unreachable */ }
+    rep.emit(["event": "cancelled", "reason": cancel.reason ?? "interrupted"])
+    FileHandle.standardError.write("cancelled\n".data(using: .utf8)!)
+    exit(ExitCode.cancelled.rawValue)
 }
 
 /// `--model small|large|mv` → installed Modelr slot directory. Search order: $HY3D_MODELS_DIR,
@@ -103,7 +192,7 @@ struct ShapeInputs {
 
 /// Collect the conditioning input: one positional image, per-view flags, `--views a=..,b=..`,
 /// or `--sheet` (split by layout + OCR or explicit `--order`).
-func collectShapeInputs(_ args: Args, rep: Reporter) throws -> ShapeInputs {
+func collectShapeInputs(_ args: Args, rep: Reporter, cancel: CancelFlag) throws -> ShapeInputs {
     var inputs = ShapeInputs()
     func load(_ path: String, _ what: String) throws -> CGImage {
         guard let cg = loadCGImage(path) else {
@@ -148,8 +237,10 @@ func collectShapeInputs(_ args: Args, rep: Reporter) throws -> ShapeInputs {
             }
         }
         let split: SheetSplit
-        do { split = try ImageSheet.split(image: sheet, layout: layout, order: order, ocr: !args.flag("no-ocr")) }
-        catch let e as SheetError {
+        do {
+            split = try ImageSheet.split(image: sheet, layout: layout, order: order, ocr: !args.flag("no-ocr"),
+                                         isCancelled: { cancel.isSet })
+        } catch let e as SheetError {
             throw ShapeCLIError(code: { if case .orderNeeded = e { return "sheet_order_needed" }; return "sheet_split_failed" }(),
                                 exit: .input, message: e.localizedDescription)
         }
@@ -183,22 +274,39 @@ func collectShapeInputs(_ args: Args, rep: Reporter) throws -> ShapeInputs {
 
 func saveViews(_ views: [ViewImage], to dir: String, rep: Reporter) throws {
     let d = URL(fileURLWithPath: dir, isDirectory: true)
-    try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+    do { try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+    catch {
+        throw ShapeCLIError(code: "write_failed", exit: .failed,
+                            message: "couldn't create \(dir): \(error.localizedDescription)")
+    }
     for v in views {
         let url = d.appendingPathComponent("\(v.slot.name).png")
-        guard let dst = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else { continue }
+        guard let dst = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            throw ShapeCLIError(code: "write_failed", exit: .failed, message: "couldn't create \(url.path)")
+        }
         CGImageDestinationAddImage(dst, v.image, nil)
-        CGImageDestinationFinalize(dst)
+        guard CGImageDestinationFinalize(dst) else {
+            throw ShapeCLIError(code: "write_failed", exit: .failed, message: "couldn't write \(url.path)")
+        }
         rep.info("saved \(v.slot.name) view", ["event": "view_saved", "view": v.slot.name, "path": url.path])
     }
 }
 
 func cmdShape(_ args: Args) throws {
     let rep = Reporter(json: args.flag("json"))
-    do { try runShape(args, rep: rep) } catch let e as ShapeCLIError { rep.fail(e) }
+    let cancel = CancelFlag()
+    installCancelHandlers(cancel, json: rep.json)
+    do { try runShape(args, rep: rep, cancel: cancel) }
+    catch let e as ShapeCLIError { rep.fail(e) }
+    catch is CancellationError { failCancelled(cancel, rep: rep) }
+    catch let e as ShapeCheckpointError {
+        rep.fail(ShapeCLIError(code: "model_load_failed", exit: .weights, message: e.localizedDescription))
+    }
+    catch { rep.fail(ShapeCLIError(code: "generation_failed", exit: .failed, message: error.localizedDescription)) }
 }
 
-private func runShape(_ args: Args, rep: Reporter) throws {
+private func runShape(_ args: Args, rep: Reporter, cancel: CancelFlag) throws {
+    try rejectUnknownFlags(args, allowed: shapeFlagNames)
     guard let out = args.str("o", "output") else {
         throw ShapeCLIError(code: "invalid_arguments", exit: .usage, message: "shape: missing -o <out.glb|obj|stl|ply>")
     }
@@ -207,27 +315,39 @@ private func runShape(_ args: Args, rep: Reporter) throws {
     guard ["glb", "obj", "stl", "ply"].contains(format) else {
         throw ShapeCLIError(code: "invalid_arguments", exit: .usage, message: "unsupported output format '\(format)' (glb, obj, stl, ply)")
     }
+    if let l = args.str("layout"), l != "auto", SheetLayout(rawValue: l) == nil {
+        throw usageError("--layout must be auto, 2x2, 1x4 or 4x1")
+    }
+
+    // Validate every numeric flag before doing any work.
+    let seed = try args.validatedSeed()
+    let stepsArg = try args.validatedSteps()
+    let resolution = try args.validatedOctree()
+    let guidance = try args.validatedGuidance()
+    let quantize = try args.validatedQuantize()
 
     // weights: --weights <dir|file> or --model small|large|mv
     var wURL: URL?
     var modelName = "custom"
+    let modelArg = args.str("model")?.lowercased()
+    if let m = modelArg, m != "auto", !knownModelNames.contains(m) {
+        throw usageError("unknown --model '\(args.str("model") ?? m)' (use small, large, mv, mv-fast, mv-std or auto)")
+    }
     if let w = args.str("weights") {
         wURL = resolveShapeWeights(w)
         if wURL == nil { throw ShapeCLIError(code: "weights_missing", exit: .weights, message: "no .safetensors checkpoint under \(w)") }
-    } else {
-        let m = args.str("model") ?? "auto"
-        if m != "auto" {
-            let (slug, dir) = resolveModelSlot(m)
-            modelName = slug
-            guard let dir else {
-                throw ShapeCLIError(code: "weights_missing", exit: .weights,
-                                    message: "model '\(slug)' is not installed. Install it in Modelr (Settings → Models) or pass --weights <dir>")
-            }
-            wURL = dir.appendingPathComponent("model.fp16.safetensors")
+    } else if let m = modelArg, m != "auto" {
+        let (slug, dir) = resolveModelSlot(m)
+        modelName = slug
+        guard let dir else {
+            throw ShapeCLIError(code: "weights_missing", exit: .weights,
+                                message: "model '\(slug)' is not installed. Install it in Modelr (Settings → Models) or pass --weights <dir>")
         }
+        wURL = dir.appendingPathComponent("model.fp16.safetensors")
     }
 
-    let inputs = try collectShapeInputs(args, rep: rep)
+    let inputs = try collectShapeInputs(args, rep: rep, cancel: cancel)
+    try throwIfCancelled(cancel, rep: rep)
     let multi = !inputs.views.isEmpty
     if wURL == nil {                                    // --model auto: mv for views, else large → small → mv
         let order = multi ? ["mv"] : ["large", "small", "mv"]
@@ -246,40 +366,43 @@ private func runShape(_ args: Args, rep: Reporter) throws {
                             message: "\(weights.deletingLastPathComponent().lastPathComponent) is a single-view checkpoint; multi-view input needs --model mv")
     }
 
-    let quantize = args.int("quantize") ?? 0
-    let seed = UInt64(args.int("seed") ?? 0)
-    let resolution = args.int("octree", "resolution") ?? 256
-    let guidance = args.float("guidance") ?? 5.0
     let viewCount = multi ? inputs.views.count : 1
     let ckptBytes = (try? FileManager.default.attributesOfItem(atPath: weights.path)[.size] as? UInt64) ?? 5_000_000_000
     var lowMemory = args.flag("low-memory")
-    let need = MemoryBudget.estimateShapeRunBytes(checkpointBytes: ckptBytes, quantize: quantize, views: viewCount, lowMemory: lowMemory, cfg: cfg)
+    let need = MemoryBudget.estimateShapeRunBytes(checkpointBytes: ckptBytes, quantize: quantize, views: viewCount, lowMemory: lowMemory, cfg: cfg, resolution: resolution)
     let avail = MemoryBudget.availableBytes()
     if !lowMemory && need > avail && !args.flag("no-auto-low-memory") {
         lowMemory = true
         rep.info("available memory \(MemoryBudget.gb(avail)) < estimated \(MemoryBudget.gb(need)); enabling low-memory mode",
                  ["event": "low_memory_enabled"])
     }
-    let needLow = MemoryBudget.estimateShapeRunBytes(checkpointBytes: ckptBytes, quantize: quantize, views: viewCount, lowMemory: true, cfg: cfg)
+    let needLow = MemoryBudget.estimateShapeRunBytes(checkpointBytes: ckptBytes, quantize: quantize, views: viewCount, lowMemory: true, cfg: cfg, resolution: resolution)
     if needLow > MemoryBudget.physicalBytes {
         throw ShapeCLIError(code: "insufficient_memory", exit: .memory,
                             message: "this run needs ~\(MemoryBudget.gb(needLow)) but the Mac has \(MemoryBudget.gb(MemoryBudget.physicalBytes)); try --quantize 8")
     }
 
-    let cancel = CancelFlag()
-    installCancelHandlers(cancel)
     let watcher = MemoryPressureWatcher(onCritical: { cancel.set("memory_pressure") })
 
     rep.info("loading \(weights.deletingLastPathComponent().lastPathComponent)",
              ["event": "loading", "model": modelName, "weights": weights.path, "multiview": isMV,
               "quantize": quantize, "low_memory": lowMemory])
     let tLoad = Date()
-    let gen = try ShapeGenerator(weightsURL: weights, quantize: quantize, lowMemory: lowMemory)
-    let steps = args.int("steps") ?? gen.defaultSteps
+    let gen: ShapeGenerator
+    do {
+        gen = try ShapeGenerator(weightsURL: weights, quantize: quantize, lowMemory: lowMemory)
+    } catch let e as ShapeCheckpointError {
+        throw ShapeCLIError(code: "model_load_failed", exit: .weights, message: e.localizedDescription)
+    } catch {
+        throw ShapeCLIError(code: "model_load_failed", exit: .weights,
+                            message: "couldn't load \(weights.path): \(error.localizedDescription)")
+    }
+    let loadSeconds = -tLoad.timeIntervalSinceNow
+    let steps = stepsArg ?? gen.defaultSteps
     rep.info(String(format: "loaded in %.1fs  steps=%d guidance=%.1f octree=%d seed=%llu views=%@",
-                    -tLoad.timeIntervalSinceNow, steps, guidance, resolution, seed,
+                    loadSeconds, steps, guidance, resolution, seed,
                     multi ? inputs.views.sorted { $0.slot < $1.slot }.map(\.slot.name).joined(separator: ",") : "single"),
-             ["event": "loaded", "seconds": -tLoad.timeIntervalSinceNow, "steps": steps,
+             ["event": "loaded", "seconds": loadSeconds, "steps": steps,
               "views": multi ? inputs.views.map(\.slot.name) : ["single"]])
 
     let onProgress: (ShapeGenerator.Progress) -> Void = { p in rep.progress(p.stage, p.fraction) }
@@ -292,20 +415,16 @@ private func runShape(_ args: Args, rep: Reporter) throws {
             mesh = gen.generate(image: inputs.single!, steps: steps, guidance: guidance, seed: seed,
                                 resolution: resolution, isCancelled: { cancel.isSet }, onProgress: onProgress)
         }
+    } catch is CancellationError {
+        throw CancellationError()
     } catch {
         throw ShapeCLIError(code: "invalid_input", exit: .input, message: error.localizedDescription)
     }
     _ = watcher
-    if let reason = cancel.reason {
-        if reason == "memory_pressure" {
-            throw ShapeCLIError(code: "memory_pressure", exit: .memory,
-                                message: "cancelled under critical memory pressure; retry with --low-memory or --quantize 8, or close other apps")
-        }
-        rep.emit(["event": "cancelled", "reason": reason])
-        FileHandle.standardError.write("cancelled (\(reason))\n".data(using: .utf8)!)
-        exit(ExitCode.cancelled.rawValue)
-    }
     guard let mesh, !mesh.vertices.isEmpty, !mesh.faces.isEmpty else {
+        // A cancel or memory-pressure event that arrives after the mesh exists is ignored: the
+        // finished output is written and reported as success.
+        try throwIfCancelled(cancel, rep: rep)
         throw ShapeCLIError(code: "generation_failed", exit: .failed, message: "the model produced an empty mesh (check the input images)")
     }
     do { try MeshFiles.write(mesh, to: outURL, format: format) } catch {
@@ -320,7 +439,7 @@ private func runShape(_ args: Args, rep: Reporter) throws {
         "stats": [
             "cond_tokens": st.condTokens, "conditioning_s": st.conditioningSeconds, "denoise_s": st.denoiseSeconds,
             "decode_s": st.decodeSeconds, "mesh_s": st.meshSeconds, "total_s": st.totalSeconds,
-            "load_s": -tLoad.timeIntervalSinceNow - st.totalSeconds,
+            "load_s": loadSeconds,
             "peak_mlx_bytes": st.peakMLXBytes, "footprint_bytes": MemoryBudget.footprintBytes(),
             "memory_pressure_warning": watcher.sawWarning,
         ] as [String: Any],
@@ -372,17 +491,32 @@ enum MeshFiles {
 
 func cmdSplitSheet(_ args: Args) throws {
     let rep = Reporter(json: args.flag("json"))
-    guard let path = args.positional.first, let img = loadCGImage(path) else {
-        rep.fail(ShapeCLIError(code: "image_unreadable", exit: .input, message: "split-sheet: missing or unreadable <sheet.png>"))
-    }
-    guard let out = args.str("o", "output") else {
-        rep.fail(ShapeCLIError(code: "invalid_arguments", exit: .usage, message: "split-sheet: missing -o <dir>"))
-    }
-    let layout = args.str("layout").flatMap { $0 == "auto" ? nil : SheetLayout(rawValue: $0) }
-    var order: [ViewSlot?]?
-    if let o = args.str("order"), o != "auto" { order = try ImageSheet.parseOrder(o) }
+    let cancel = CancelFlag()
+    installCancelHandlers(cancel, json: rep.json)
     do {
-        let split = try ImageSheet.split(image: img, layout: layout, order: order, ocr: !args.flag("no-ocr"))
+        try rejectUnknownFlags(args, allowed: splitSheetFlagNames)
+        guard let path = args.positional.first, let img = loadCGImage(path) else {
+            throw ShapeCLIError(code: "image_unreadable", exit: .input, message: "split-sheet: missing or unreadable <sheet.png>")
+        }
+        guard let out = args.str("o", "output") else {
+            throw ShapeCLIError(code: "invalid_arguments", exit: .usage, message: "split-sheet: missing -o <dir>")
+        }
+        var layout: SheetLayout?
+        if let l = args.str("layout"), l != "auto" {
+            guard let parsed = SheetLayout(rawValue: l) else {
+                throw ShapeCLIError(code: "invalid_arguments", exit: .usage, message: "--layout must be auto, 2x2, 1x4 or 4x1")
+            }
+            layout = parsed
+        }
+        var order: [ViewSlot?]?
+        if let o = args.str("order"), o != "auto" {
+            do { order = try ImageSheet.parseOrder(o) } catch {
+                throw ShapeCLIError(code: "invalid_arguments", exit: .usage, message: error.localizedDescription)
+            }
+        }
+        let split = try ImageSheet.split(image: img, layout: layout, order: order, ocr: !args.flag("no-ocr"),
+                                         isCancelled: { cancel.isSet })
+        try throwIfCancelled(cancel, rep: rep)
         try saveViews(split.views, to: out, rep: rep)
         let cells = split.cells.map { c -> [String: Any] in
             ["index": c.index, "rect": [c.rect.minX, c.rect.minY, c.rect.width, c.rect.height],
@@ -396,9 +530,15 @@ func cmdSplitSheet(_ args: Args) throws {
             print("layout \(split.layout.rawValue); views: \(split.views.map(\.slot.name).joined(separator: ", ")) -> \(out)")
             for l in split.labels { print("  ocr: \"\(l.text)\" -> \(l.slot?.name ?? "-")") }
         }
+    } catch let e as ShapeCLIError {
+        rep.fail(e)
+    } catch is CancellationError {
+        failCancelled(cancel, rep: rep)
+    } catch let e as SheetError {
+        let code: String = { if case .orderNeeded = e { return "sheet_order_needed" }; return "sheet_split_failed" }()
+        rep.fail(ShapeCLIError(code: code, exit: .input, message: e.localizedDescription))
     } catch {
-        let code: String = { if case SheetError.orderNeeded = error { return "sheet_order_needed" }; return "sheet_split_failed" }()
-        rep.fail(ShapeCLIError(code: code, exit: .input, message: error.localizedDescription))
+        rep.fail(ShapeCLIError(code: "sheet_split_failed", exit: .input, message: error.localizedDescription))
     }
 }
 

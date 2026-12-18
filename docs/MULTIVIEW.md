@@ -99,19 +99,24 @@ $HY3D shape --sheet strip.png --layout 1x4 --order front,left,back,right -o out.
 $HY3D split-sheet sheet.png -o ./views --json        # only split, to check the crops
 
 # memory / quality knobs
-#   --steps N (default 5) --octree N (SDF grid, default 256) --guidance F (default 5)
-#   --low-memory  --no-auto-low-memory  --quantize 8|4  --format glb|obj|stl|ply
+#   --steps N (1...200; default depends on the checkpoint: 5 mv-turbo, 8 2.0-turbo, 30 flow-match) --octree N (64...1024 SDF grid, default 256)
+#   --guidance F (> 0, default 5) --seed N (>= 0, default 0)
+#   --low-memory  --no-auto-low-memory  --quantize 0|4|8 (default 0 = fp16)
+#   --format glb|obj|stl|ply
 ```
 
 `--model mv|large|small|auto` finds weights installed by Modelr (`$HY3D_MODELS_DIR`, then
 `~/Library/Application Support/Modelr-Dev/models`, then `.../Modelr/models`); `--weights <dir>`
-points at any checkpoint directory (`model.fp16.safetensors` + `config.yaml`).
+points at any checkpoint directory (`model.fp16.safetensors` + `config.yaml`). An unknown
+`--model`, an unknown flag, a bad `--layout`, or an out-of-range numeric flag is a usage error
+(exit `2`); an installed model folder that is not a valid shape checkpoint fails at load with
+exit `3`.
 
 With `--json`, stdout carries one JSON object per line and nothing else:
 
 ```json
-{"event":"info","message":"loading shape-mv-turbo","multiview":true,"low_memory":false,"quantize":0,"weights":"…"}
-{"event":"info","message":"loaded in 0.0s  steps=5 …","steps":5,"views":["front","left","back"]}
+{"event":"loading","message":"loading shape-mv-turbo","multiview":true,"low_memory":false,"quantize":0,"weights":"…"}
+{"event":"loaded","message":"loaded in 0.0s  steps=5 …","steps":5,"views":["front","left","back"]}
 {"event":"progress","stage":"Conditioning 3 views","fraction":0.05}
 {"event":"progress","stage":"Denoising","fraction":0.4}
 {"event":"result","output":"/abs/out.glb","format":"glb","vertices":137820,"faces":275624,
@@ -121,11 +126,21 @@ With `--json`, stdout carries one JSON object per line and nothing else:
 {"event":"error","code":"sheet_order_needed","message":"Couldn't detect view labels for every cell … Pass an explicit order, e.g. --order front,left,back,right"}
 ```
 
-Exit codes: `0` ok, `1` failed, `2` usage, `3` weights missing, `4` bad input (unreadable image,
-duplicate view, sheet needs `--order`), `5` not enough memory, `130` cancelled (SIGINT/SIGTERM;
-no partial output file is left). Error codes: `invalid_arguments`, `invalid_input`, `image_unreadable`,
-`weights_missing`, `model_incompatible`, `insufficient_memory`, `memory_pressure`,
-`sheet_order_needed`, `sheet_split_failed`, `generation_failed`, `write_failed`.
+`info` events keep their own event name (`loading`, `loaded`, `low_memory_enabled`, `view_saved`);
+`message` carries the human-readable text. Error codes: `invalid_arguments`, `invalid_input`,
+`image_unreadable`, `weights_missing`, `model_load_failed`, `model_incompatible`,
+`insufficient_memory`, `memory_pressure`, `sheet_order_needed`, `sheet_split_failed`,
+`generation_failed`, `write_failed`.
+
+Exit codes: `0` ok, `1` failed (generation or output write), `2` usage (bad arguments, unknown
+flag, a value option missing its value, unknown `--model`, out-of-range number, bad `--layout`,
+a view given more than once), `3` weights missing or checkpoint
+load failure, `4` bad input (unreadable image, sheet needs `--order`),
+`5` not enough memory / critical memory pressure, `130` cancelled (SIGINT/SIGTERM; a cancel
+during generation leaves no partial output file, while a cancel after the mesh is complete is
+ignored and the output is kept). Every error under `shape` and `split-sheet` emits one
+`{"event":"error","code":…,"message":…}` line with `--json`. The first SIGINT/SIGTERM cancels
+cooperatively; a second one emits `{"event":"cancelled","reason":…}` and exits `130` immediately.
 
 Example for a Blender MCP agent: run `hy3d shape … --json`, read the `result` line, then import
 `output` with `bpy.ops.import_scene.gltf(filepath=…)` (the glTF importer converts Y-up to Z-up).

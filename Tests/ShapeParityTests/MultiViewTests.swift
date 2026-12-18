@@ -1,7 +1,7 @@
 import XCTest
 import CoreGraphics
 import MLX
-import Hy3DMLX
+@testable import Hy3DMLX
 
 /// Multi-view (Hunyuan3D-2mv): view embedding, view naming, image-sheet layout / order / label
 /// parsing and splitting (pure logic, always run), plus checkpoint parity against the official
@@ -136,6 +136,141 @@ final class MultiViewTests: XCTestCase {
             let aspect = Double(img.width) / Double(img.height), want = Double(s.0) / Double(s.1)
             XCTAssertEqual(aspect, want, accuracy: 0.12, "\(slot.name): \(img.width)x\(img.height)")
             XCTAssertLessThan(img.width, 150, "\(slot.name) crop kept the cell frame")
+        }
+    }
+
+    func testReadConfigStripsCommentsOutsideQuotes() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mvcfg-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let text = """
+        model:
+          params:
+            depth: 8
+            depth_single_blocks: 16
+            num_latents: 512
+        conditioner:
+          params:
+            type: "Dino#ImageEncoderMV" # trailing comment
+        """
+        try text.write(to: dir.appendingPathComponent("config.yaml"), atomically: true, encoding: .utf8)
+        let cfg = ShapeGenerator.readConfig(dir.appendingPathComponent("model.fp16.safetensors"))
+        XCTAssertEqual(cfg?.conditioner, "Dino#ImageEncoderMV")
+        XCTAssertEqual(ShapeGenerator.stripComment("front # note"), "front ")
+        XCTAssertEqual(ShapeGenerator.stripComment("'a # b' # note"), "'a # b' ")
+    }
+
+    func testUnquoteScalars() {
+        XCTAssertEqual(ShapeGenerator.unquote("\"DinoImageEncoderMV\""), "DinoImageEncoderMV")
+        XCTAssertEqual(ShapeGenerator.unquote("'true'"), "true")
+        XCTAssertEqual(ShapeGenerator.unquote("\"mixed'"), "\"mixed'")
+        XCTAssertEqual(ShapeGenerator.unquote("\""), "\"")
+        XCTAssertEqual(ShapeGenerator.unquote("plain"), "plain")
+    }
+
+    func testReadConfigUnquotesGuidanceEmbed() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mvcfgq-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let text = "depth: 8\ndepth_single_blocks: 16\nnum_latents: 512\nguidance_embed: \"true\"\ntype: \"DinoImageEncoderMV\"\n"
+        try text.write(to: dir.appendingPathComponent("config.yaml"), atomically: true, encoding: .utf8)
+        let cfg = ShapeGenerator.readConfig(dir.appendingPathComponent("model.fp16.safetensors"))
+        XCTAssertEqual(cfg?.guidanceEmbed, true)
+        XCTAssertEqual(cfg?.conditioner, "DinoImageEncoderMV")
+    }
+
+    func testExtractIgnoresNullAndNonFiniteExclusionRects() {
+        let ctx = CGContext(data: nil, width: 100, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 100, height: 100))
+        ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1)); ctx.fill(CGRect(x: 30, y: 25, width: 40, height: 50))
+        let img = ctx.makeImage()!
+        let bad = [CGRect.null, CGRect(x: CGFloat.infinity, y: 0, width: 10, height: 10),
+                   CGRect(x: 1e30, y: -1e30, width: 1, height: 1), CGRect(x: 5, y: 5, width: 0, height: 4)]
+        let out = ImageSheet.extract(from: img, crop: CGRect(x: 0, y: 0, width: 100, height: 100),
+                                     excluding: bad, useVisionFallback: false)
+        XCTAssertNotNil(out)
+    }
+
+    func testCheckpointMissingConditionerKeyIsRejected() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nocond-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let names = ["model.latent_in.weight", "model.final_layer.linear.weight",
+                     "model.double_blocks.7.img_attn.qkv.weight", "model.single_blocks.15.linear1.weight",
+                     "vae.post_kl.weight", "vae.geo_decoder.query_proj.weight",
+                     "vae.transformer.resblocks.0.attn.c_qkv.weight"]
+        var entries: [String] = []
+        for (i, n) in names.enumerated() {
+            entries.append("\"\(n)\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[\(i * 2),\(i * 2 + 2)]}")
+        }
+        let header = "{" + entries.joined(separator: ",") + "}"
+        let padded = header + String(repeating: " ", count: (8 - header.utf8.count % 8) % 8)
+        var data = Data()
+        var len = UInt64(padded.utf8.count).littleEndian
+        withUnsafeBytes(of: &len) { data.append(contentsOf: $0) }
+        data.append(Data(padded.utf8))
+        data.append(Data(count: names.count * 2))
+        let url = dir.appendingPathComponent("model.fp16.safetensors")
+        try data.write(to: url)
+        XCTAssertThrowsError(try ShapeGenerator(weightsURL: url)) {
+            guard case ShapeCheckpointError.invalid(_, let missing) = $0 else {
+                return XCTFail("expected ShapeCheckpointError, got \($0)")
+            }
+            XCTAssertEqual(missing.count, 1)
+            XCTAssertTrue(missing.first?.hasSuffix("patch_embeddings.projection.weight") ?? false)
+        }
+    }
+
+    func testSplitHonoursCancellation() {
+        let ctx = CGContext(data: nil, width: 400, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 100))
+        ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+        for i in 0 ..< 4 { ctx.fill(CGRect(x: i * 100 + 35, y: 25, width: 30, height: 50)) }
+        let sheet = ctx.makeImage()!
+        var polls = 0
+        XCTAssertThrowsError(try ImageSheet.split(image: sheet, layout: .row1x4,
+                                                 order: [.front, .left, .back, .right], ocr: false,
+                                                 isCancelled: { polls += 1; return polls > 1 })) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+        XCTAssertEqual(polls, 2)
+    }
+
+    func testExtractDownscalesLargeCellForAnalysis() throws {
+        let w = 2200, h = 1000
+        let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.setFillColor(CGColor(red: 0.2, green: 0.3, blue: 0.6, alpha: 1))
+        ctx.fill(CGRect(x: 900, y: 400, width: 400, height: 200))
+        let sheet = ctx.makeImage()!
+        let cut = try XCTUnwrap(ImageSheet.extract(from: sheet, crop: CGRect(x: 0, y: 0, width: w, height: h),
+                                                   useVisionFallback: false))
+        XCTAssertLessThanOrEqual(max(cut.width, cut.height), 2048)
+        XCTAssertEqual(Double(cut.width) / Double(cut.height), 2.0, accuracy: 0.25)
+    }
+
+    func testInvalidCheckpointThrowsShapeCheckpointError() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("badcp-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let header = "{\"__metadata__\":{}}"
+        let padded = header + String(repeating: " ", count: (8 - header.utf8.count % 8) % 8)
+        var data = Data()
+        var len = UInt64(padded.utf8.count).littleEndian
+        withUnsafeBytes(of: &len) { data.append(contentsOf: $0) }
+        data.append(Data(padded.utf8))
+        let url = dir.appendingPathComponent("model.fp16.safetensors")
+        try data.write(to: url)
+        XCTAssertThrowsError(try ShapeGenerator(weightsURL: url)) {
+            guard case ShapeCheckpointError.invalid = $0 else {
+                return XCTFail("expected ShapeCheckpointError, got \($0)")
+            }
         }
     }
 
