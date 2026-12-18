@@ -105,8 +105,8 @@ $HY3D split-sheet sheet.png -o ./views --json        # only split, to check the 
 #   --format glb|obj|stl|ply
 ```
 
-`--model mv|large|small|auto` finds weights installed by Modelr (`$HY3D_MODELS_DIR`, then
-`~/Library/Application Support/Modelr-Dev/models`, then `.../Modelr/models`); `--weights <dir>`
+`--model mv|mv-fast|mv-std|large|small|auto` finds weights installed by Modelr (`$HY3D_MODELS_DIR`,
+then `~/Library/Application Support/Modelr/models`); `--weights <dir>`
 points at any checkpoint directory (`model.fp16.safetensors` + `config.yaml`). An unknown
 `--model`, an unknown flag, a bad `--layout`, or an out-of-range numeric flag is a usage error
 (exit `2`); an installed model folder that is not a valid shape checkpoint fails at load with

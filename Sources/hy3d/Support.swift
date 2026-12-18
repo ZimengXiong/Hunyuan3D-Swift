@@ -233,7 +233,7 @@ func printUsage() {
       • --json prints one JSON object per line (events: info, loading, loaded, progress, result,
         error, cancelled). Exit codes: 0 ok, 1 failed, 2 usage, 3 weights missing, 4 bad input /
         sheet needs --order, 5 memory, 130 cancelled.
-      • --model resolves installed Modelr slots ($HY3D_MODELS_DIR, then Modelr-Dev, then Modelr).
+      • --model resolves installed Modelr slots ($HY3D_MODELS_DIR, then Modelr).
       • shape --weights points at a checkpoint directory (model.fp16.safetensors + config.yaml).
       • paint --weights points at a weights root containing hunyuan3d-paint-v2-0/,
         hunyuan3d-paintpbr-v2-1/, dinov2-giant/, realesrgan/.

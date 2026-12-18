@@ -175,7 +175,6 @@ func resolveModelSlot(_ name: String) -> (slug: String, dir: URL?) {
     var roots: [URL] = []
     if let env = ProcessInfo.processInfo.environment["HY3D_MODELS_DIR"] { roots.append(URL(fileURLWithPath: env)) }
     let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-    roots.append(support.appendingPathComponent("Modelr-Dev/models"))
     roots.append(support.appendingPathComponent("Modelr/models"))
     for r in roots {
         let d = r.appendingPathComponent(slug)

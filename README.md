@@ -55,12 +55,23 @@ hf download zimengxiong/hunyuan3d-mlx-shape-small --local-dir weights/shape-smal
 hf download zimengxiong/hunyuan3d-mlx-paint-large --local-dir weights/paint-large
 ```
 
-four supported slots:
+the multi-view checkpoints are used as tencent ships them, no conversion:
 
-- shape small: `hunyuan3d-dit-v2-mini`
-- shape large: `hunyuan3d-dit-v2-0-turbo`
+```bash
+hf download tencent/Hunyuan3D-2mv --include "hunyuan3d-dit-v2-mv-turbo/*" --local-dir weights/2mv
+```
+
+supported slots (`--model` name in brackets):
+
+- shape small: `hunyuan3d-dit-v2-mini` (`small`)
+- shape large: `hunyuan3d-dit-v2-0-turbo` (`large`)
+- shape multi-view turbo: `hunyuan3d-dit-v2-mv-turbo` (`mv`), 5 steps, fastest
+- shape multi-view fast: `hunyuan3d-dit-v2-mv-fast` (`mv-fast`), 30 steps, more detail
+- shape multi-view standard: `hunyuan3d-dit-v2-mv` (`mv-std`), 30 steps with cfg, best and slowest
 - paint small: `hunyuan3d-paint-v2-0`
 - paint large: `hunyuan3d-paintpbr-v2-1`
+
+`--model` finds weights installed by modelr (`$HY3D_MODELS_DIR`, then `~/Library/Application Support/Modelr/models`); `--weights <dir>` points at any checkpoint folder.
 
 ## run
 
@@ -78,6 +89,21 @@ shape only:
 swift run -c release hy3d shape photo.png -o mesh.glb \
   --weights weights/shape-small
 ```
+
+multi-view shape, 1-4 tagged views:
+
+```bash
+swift run -c release hy3d shape --front f.png --left l.png --back b.png -o mesh.glb \
+  --weights weights/2mv/hunyuan3d-dit-v2-mv-turbo
+```
+
+one image sheet (2x2, 1x4 or 4x1), view order read from ocr labels:
+
+```bash
+swift run -c release hy3d shape --sheet sheet.png -o mesh.glb --model mv --json
+```
+
+`--json` prints one event per line for agents; flags, exit codes and benchmarks are in [`docs/MULTIVIEW.md`](docs/MULTIVIEW.md).
 
 paint an existing mesh:
 
